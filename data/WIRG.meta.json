@@ -1,0 +1,18 @@
+{
+  "instrument": {
+    "symbol": "WIRG",
+    "name": "PT WIR ASIA Tbk",
+    "exchange": "IDX",
+    "currency": "IDR",
+    "tz": "Asia/Jakarta",
+    "lot_size": 100,
+    "tick_size": 1.0,
+    "use_idx_tick_bands": true
+  },
+  "adjusted": true,
+  "source": "yahoo:WIRG.JK",
+  "updated_at": 1798730584352,
+  "bars": 1135,
+  "start_ts": 1649030400000,
+  "end_ts": 1798588800000
+}

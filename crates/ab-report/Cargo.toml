@@ -1,0 +1,9 @@
+[package]
+name = "ab-report"
+version.workspace = true
+edition.workspace = true
+
+[dependencies]
+ab-core = { path = "../ab-core" }
+ab-engine = { path = "../ab-engine" }
+serde_json = { workspace = true }

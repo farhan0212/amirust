@@ -1,0 +1,18 @@
+{
+  "instrument": {
+    "symbol": "EPAC",
+    "name": "PT Megalestari Epack Sentosaraya Tbk",
+    "exchange": "IDX",
+    "currency": "IDR",
+    "tz": "Asia/Jakarta",
+    "lot_size": 100,
+    "tick_size": 1.0,
+    "use_idx_tick_bands": true
+  },
+  "adjusted": true,
+  "source": "yahoo:EPAC.JK",
+  "updated_at": 1798730584352,
+  "bars": 1565,
+  "start_ts": 1593561600000,
+  "end_ts": 1798588800000
+}

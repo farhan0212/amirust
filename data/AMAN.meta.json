@@ -1,0 +1,18 @@
+{
+  "instrument": {
+    "symbol": "AMAN",
+    "name": "PT Makmur Berkah Amanda Tbk",
+    "exchange": "IDX",
+    "currency": "IDR",
+    "tz": "Asia/Jakarta",
+    "lot_size": 100,
+    "tick_size": 1.0,
+    "use_idx_tick_bands": true
+  },
+  "adjusted": true,
+  "source": "yahoo:AMAN.JK",
+  "updated_at": 1798730584352,
+  "bars": 1635,
+  "start_ts": 1584057600000,
+  "end_ts": 1798588800000
+}

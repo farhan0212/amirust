@@ -1,0 +1,18 @@
+{
+  "instrument": {
+    "symbol": "SOLA",
+    "name": "PT Xolare RCR Energy TBK",
+    "exchange": "IDX",
+    "currency": "IDR",
+    "tz": "Asia/Jakarta",
+    "lot_size": 100,
+    "tick_size": 1.0,
+    "use_idx_tick_bands": true
+  },
+  "adjusted": true,
+  "source": "yahoo:SOLA.JK",
+  "updated_at": 1798730584352,
+  "bars": 634,
+  "start_ts": 1715126400000,
+  "end_ts": 1798588800000
+}

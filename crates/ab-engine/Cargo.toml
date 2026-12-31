@@ -1,0 +1,12 @@
+[package]
+name = "ab-engine"
+version.workspace = true
+edition.workspace = true
+
+[dependencies]
+ab-core = { path = "../ab-core" }
+ab-strategy = { path = "../ab-strategy" }
+serde = { workspace = true }
+serde_json = { workspace = true }
+thiserror = { workspace = true }
+sha2 = { workspace = true }

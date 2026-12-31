@@ -1,0 +1,236 @@
+<script lang="ts">
+  import type { BacktestResult, StrategyDescriptor, Trade } from '../lib/types';
+  import {
+    fmtCompactIdr,
+    formatDateShort,
+    fmtDateTime,
+    fmtIdr,
+    fmtNum,
+    fmtPct,
+    fmtPctPlain,
+    formatDate,
+    toneClass,
+  } from '../lib/format';
+  import RobustnessPanel from './RobustnessPanel.svelte';
+
+  export let result: BacktestResult | null = null;
+  export let selectedTradeId: number | null = null;
+  export let onSelectTrade: (tr: Trade) => void = () => {};
+  export let basePayload: any = null;
+  export let strategyDesc: StrategyDescriptor | undefined = undefined;
+  export let strategyMode = '';
+  export let onApplyParams: (params: Record<string, number>) => void = () => {};
+
+  let activeTab:
+    | 'summary'
+    | 'trades'
+    | 'monthly'
+    | 'manifest'
+    | 'optimize'
+    | 'walkforward'
+    | 'montecarlo' = 'summary';
+
+  $: m = result?.metrics;
+  $: kpis = m ? buildKpis(m) : [];
+
+  function buildKpis(m: any) {
+    return [
+      { label: 'Total Return', value: fmtPct(m.total_return), tone: toneClass(m.total_return), sub: `Akhir ${fmtCompactIdr(m.final_equity)}` },
+      { label: 'CAGR', value: fmtPct(m.cagr), tone: toneClass(m.cagr), sub: `Awal ${fmtCompactIdr(m.initial_equity)}` },
+      { label: 'Max Drawdown', value: fmtPctPlain(m.max_drawdown), tone: 'neg', sub: `${m.max_drawdown_duration_bars} bar` },
+      { label: 'Sharpe', value: fmtNum(m.sharpe, 2), tone: (m.sharpe ?? 0) > 1 ? 'pos' : '', sub: 'harian × √252' },
+      { label: 'Sortino', value: fmtNum(m.sortino, 2), tone: (m.sortino ?? 0) > 1 ? 'pos' : '', sub: 'downside deviasi' },
+      { label: 'Calmar', value: fmtNum(m.calmar, 2), tone: '' },
+      { label: 'Volatilitas', value: fmtPctPlain(m.volatility), tone: '', sub: 'tahunan' },
+      { label: 'Win Rate', value: fmtPctPlain(m.win_rate), tone: m.win_rate >= 0.5 ? 'pos' : '', sub: `${m.trades} trade` },
+      { label: 'Profit Factor', value: fmtNum(m.profit_factor, 2), tone: (m.profit_factor ?? 0) > 1 ? 'pos' : '' },
+      { label: 'Expectancy', value: fmtIdr(m.expectancy), tone: toneClass(m.expectancy), sub: 'per trade' },
+      { label: 'Exposure', value: fmtPctPlain(m.exposure), tone: '', sub: 'waktu di pasar' },
+      { label: 'Turnover', value: `${fmtNum(m.turnover, 2)}x`, tone: '', sub: 'notional / ekuitas' },
+      { label: 'Alpha (thn)', value: fmtPct(m.alpha), tone: toneClass(m.alpha), sub: 'vs benchmark' },
+      { label: 'Beta', value: fmtNum(m.beta, 2), tone: '' },
+      { label: 'Korelasi', value: fmtNum(m.correlation, 2), tone: '' },
+      { label: 'Benchmark', value: fmtPct(m.benchmark_return), tone: toneClass(m.benchmark_return), sub: result?.manifest.benchmark_symbol || '—' },
+      { label: 'Komisi Total', value: fmtCompactIdr(m.total_commission), tone: 'neg', sub: `${m.trades} trade` },
+      { label: 'Slippage Total', value: fmtCompactIdr(m.total_slippage), tone: 'neg' },
+      { label: 'Avg Win', value: fmtCompactIdr(m.avg_win ?? 0), tone: 'pos' },
+      { label: 'Avg Loss', value: fmtCompactIdr(m.avg_loss ?? 0), tone: 'neg' },
+      { label: 'Holding Rata-rata', value: `${fmtNum(m.avg_holding_bars, 0)} bar`, tone: '' },
+    ];
+  }
+
+  const MONTHS = ['Jan', 'Feb', 'Mar', 'Apr', 'Mei', 'Jun', 'Jul', 'Agu', 'Sep', 'Okt', 'Nov', 'Des'];
+
+  let heatmap: { year: number; months: (number | null)[]; total: number | null }[] = [];
+  let maxAbs = 0.01;
+  $: if (result) {
+    heatmap = buildHeatmap(result);
+    maxAbs = 0.01;
+    for (const row of heatmap) {
+      for (const v of row.months) if (v !== null) maxAbs = Math.max(maxAbs, Math.abs(v));
+    }
+  }
+
+  function buildHeatmap(r: BacktestResult) {
+    const byYear = new Map<number, { months: (number | null)[]; total: number | null }>();
+    for (const mr of r.monthly_returns) {
+      if (!byYear.has(mr.year)) byYear.set(mr.year, { months: Array(12).fill(null), total: null });
+      const row = byYear.get(mr.year)!;
+      if (mr.month >= 1 && mr.month <= 12) row.months[mr.month - 1] = mr.ret;
+    }
+    for (const yr of r.yearly_returns) {
+      if (!byYear.has(yr.year)) byYear.set(yr.year, { months: Array(12).fill(null), total: null });
+      byYear.get(yr.year)!.total = yr.ret;
+    }
+    return Array.from(byYear.entries())
+      .map(([year, v]) => ({ year, months: v.months, total: v.total }))
+      .sort((a, b) => a.year - b.year);
+  }
+
+  function cellStyle(ret: number | null): string {
+    if (ret === null) return '';
+    const strength = Math.min(Math.abs(ret) / maxAbs, 1);
+    const alpha = 0.12 + 0.68 * strength;
+    return ret >= 0
+      ? `background: rgba(34,197,94,${alpha.toFixed(2)});`
+      : `background: rgba(244,63,94,${alpha.toFixed(2)});`;
+  }
+
+  $: if (result && activeTab === 'trades' && result.trades.length === 0) {
+    // tetap tampilkan tab kosong dengan pesan
+  }
+</script>
+
+<div class="card results-card">
+  <div class="tabs">
+    <button class="tab" class:active={activeTab === 'summary'} on:click={() => (activeTab = 'summary')}>Ringkasan</button>
+    <button class="tab" class:active={activeTab === 'trades'} on:click={() => (activeTab = 'trades')}>
+      Trade <span class="count">{result?.trades.length ?? 0}</span>
+    </button>
+    <button class="tab" class:active={activeTab === 'monthly'} on:click={() => (activeTab = 'monthly')}>Bulanan</button>
+    <button class="tab" class:active={activeTab === 'manifest'} on:click={() => (activeTab = 'manifest')}>Manifest</button>
+    <button class="tab" class:active={activeTab === 'optimize'} on:click={() => (activeTab = 'optimize')}>Optimasi</button>
+    <button class="tab" class:active={activeTab === 'walkforward'} on:click={() => (activeTab = 'walkforward')}>Walk-Fwd</button>
+    <button class="tab" class:active={activeTab === 'montecarlo'} on:click={() => (activeTab = 'montecarlo')}>Monte Carlo</button>
+    {#if result}
+      <span class="badge green" style="margin-left:auto; margin-bottom:6px;">
+        Run {result.manifest.id.slice(0, 10)}
+      </span>
+      <span class="export-links">
+        <a class="export-link" href={`/api/runs/${result.manifest.id}/export?format=html`} title="Unduh laporan HTML mandiri">HTML</a>
+        <a class="export-link" href={`/api/runs/${result.manifest.id}/export?format=csv`} title="CSV daftar trade">CSV Trade</a>
+        <a class="export-link" href={`/api/runs/${result.manifest.id}/export?format=equity_csv`} title="CSV kurva ekuitas">CSV Equity</a>
+        <a class="export-link" href={`/api/runs/${result.manifest.id}/export?format=json`} title="JSON lengkap">JSON</a>
+      </span>
+    {/if}
+  </div>
+
+  <div class="results-body">
+    {#if activeTab === 'optimize' || activeTab === 'walkforward' || activeTab === 'montecarlo'}
+      <RobustnessPanel tab={activeTab} {result} {basePayload} {strategyDesc} {strategyMode} {onApplyParams} />
+    {:else if !result}
+      <div class="empty-state">
+        <strong>Belum ada hasil backtest.</strong><br />
+        Atur strategi & biaya di kanan, lalu tekan <strong>Jalankan Backtest</strong> (Ctrl+Enter).<br />
+        Hasil akan muncul di sini: KPI, kurva ekuitas, daftar trade, dan heatmap bulanan.
+      </div>
+    {:else if activeTab === 'summary'}
+      <div class="kpi-grid">
+        {#each kpis as k}
+          <div class="kpi">
+            <div class="k-label">{k.label}</div>
+            <div class="k-value {k.tone}">{k.value}</div>
+            {#if k.sub}<div class="k-sub">{k.sub}</div>{/if}
+          </div>
+        {/each}
+      </div>
+    {:else if activeTab === 'trades'}
+      {#if result.trades.length === 0}
+        <div class="empty-state">Tidak ada trade yang dieksekusi pada periode ini.</div>
+      {:else}
+        <div class="table-wrap">
+          <table class="trades">
+            <thead>
+              <tr>
+                <th>#</th>
+                <th class="left">Sisi</th>
+                <th class="left">Entry</th>
+                <th class="left">Exit</th>
+                <th>Qty</th>
+                <th>Harga Entry</th>
+                <th>Harga Exit</th>
+                <th>PnL</th>
+                <th>PnL %</th>
+                <th>Komisi</th>
+                <th>Bar</th>
+              </tr>
+            </thead>
+            <tbody>
+              {#each result.trades as tr (tr.id)}
+                <tr
+                  class:selected={tr.id === selectedTradeId}
+                  on:click={() => onSelectTrade(tr)}
+                  title="Klik untuk fokus ke chart"
+                >
+                  <td>{tr.id}</td>
+                  <td class="left">
+                    <span class="badge {tr.side === 'long' ? 'green' : 'red'}">{tr.side === 'long' ? 'LONG' : 'SHORT'}</span>
+                    {#if tr.exit_reason === 'end_of_data'}<span class="badge amber" style="margin-left:4px;">akhir data</span>{/if}
+                  </td>
+                  <td class="left">{formatDateShort(tr.entry_ts)}</td>
+                  <td class="left">{formatDateShort(tr.exit_ts)}</td>
+                  <td>{fmtNum(tr.qty, 0)}</td>
+                  <td>{fmtNum(tr.entry_price, 0)}</td>
+                  <td>{fmtNum(tr.exit_price, 0)}</td>
+                  <td class={toneClass(tr.pnl)}>{fmtIdr(tr.pnl)}</td>
+                  <td class={toneClass(tr.pnl_pct)}>{fmtPct(tr.pnl_pct)}</td>
+                  <td class="muted">{fmtIdr(tr.commission)}</td>
+                  <td>{tr.bars_held}</td>
+                </tr>
+              {/each}
+            </tbody>
+          </table>
+        </div>
+      {/if}
+    {:else if activeTab === 'monthly'}
+      <div style="overflow-x:auto;">
+        <table class="heatmap">
+          <thead>
+            <tr>
+              <th class="year">Tahun</th>
+              {#each MONTHS as mn}<th>{mn}</th>{/each}
+              <th>Total</th>
+            </tr>
+          </thead>
+          <tbody>
+            {#each heatmap as row}
+              <tr>
+                <td class="year">{row.year}</td>
+                {#each row.months as v}
+                  {#if v === null}
+                    <td class="empty">·</td>
+                  {:else}
+                    <td class="cell" style={cellStyle(v)} title={`${row.year} ${fmtPct(v)}`}>{fmtPct(v, 1)}</td>
+                  {/if}
+                {/each}
+                <td class="total {toneClass(row.total)}">{row.total === null ? '—' : fmtPct(row.total, 1)}</td>
+              </tr>
+            {/each}
+          </tbody>
+        </table>
+      </div>
+    {:else if activeTab === 'manifest'}
+      <div class="manifest-grid">
+        <div class="manifest-item"><div class="k">Run ID</div><div class="v mono">{result.manifest.id}</div></div>
+        <div class="manifest-item"><div class="k">Dibuat</div><div class="v">{fmtDateTime(result.manifest.created_at)}</div></div>
+        <div class="manifest-item"><div class="k">Engine / App</div><div class="v mono">{result.manifest.engine_version} / {result.manifest.app_version}</div></div>
+        <div class="manifest-item"><div class="k">Simbol</div><div class="v">{result.manifest.symbol} · {result.manifest.instrument.exchange} · {result.manifest.instrument.currency}</div></div>
+        <div class="manifest-item"><div class="k">Rentang Bar</div><div class="v">{formatDate(result.manifest.start_ts)} s.d. {formatDate(result.manifest.end_ts)} ({result.manifest.bars_count} bar)</div></div>
+        <div class="manifest-item"><div class="k">Data</div><div class="v">{result.manifest.data_source || 'lokal'} · adjusted={String(result.manifest.adjusted)}</div></div>
+        <div class="manifest-item"><div class="k">Hash Bar (SHA-256)</div><div class="v mono">{result.manifest.bars_hash.slice(0, 24)}…</div></div>
+        <div class="manifest-item"><div class="k">Benchmark</div><div class="v">{result.manifest.benchmark_symbol || '—'} · {result.manifest.benchmark_hash ? result.manifest.benchmark_hash.slice(0, 12) + '…' : '—'}</div></div>
+      </div>
+      <pre class="json">{JSON.stringify(result.manifest, null, 2)}</pre>
+    {/if}
+  </div>
+</div>

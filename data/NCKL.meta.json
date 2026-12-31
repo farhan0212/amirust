@@ -1,0 +1,18 @@
+{
+  "instrument": {
+    "symbol": "NCKL",
+    "name": "PT Trimegah Bangun Persada Tbk",
+    "exchange": "IDX",
+    "currency": "IDR",
+    "tz": "Asia/Jakarta",
+    "lot_size": 100,
+    "tick_size": 1.0,
+    "use_idx_tick_bands": true
+  },
+  "adjusted": true,
+  "source": "yahoo:NCKL.JK",
+  "updated_at": 1798730584352,
+  "bars": 883,
+  "start_ts": 1681257600000,
+  "end_ts": 1798588800000
+}

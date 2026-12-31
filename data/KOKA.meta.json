@@ -1,0 +1,18 @@
+{
+  "instrument": {
+    "symbol": "KOKA",
+    "name": "PT Koka Indonesia Tbk",
+    "exchange": "IDX",
+    "currency": "IDR",
+    "tz": "Asia/Jakarta",
+    "lot_size": 100,
+    "tick_size": 1.0,
+    "use_idx_tick_bands": true
+  },
+  "adjusted": true,
+  "source": "yahoo:KOKA.JK",
+  "updated_at": 1798730584352,
+  "bars": 768,
+  "start_ts": 1696982400000,
+  "end_ts": 1798588800000
+}

@@ -1,0 +1,18 @@
+{
+  "instrument": {
+    "symbol": "RSCH",
+    "name": "PT Charlie Hospital Semarang Tbk",
+    "exchange": "IDX",
+    "currency": "IDR",
+    "tz": "Asia/Jakarta",
+    "lot_size": 100,
+    "tick_size": 1.0,
+    "use_idx_tick_bands": true
+  },
+  "adjusted": true,
+  "source": "yahoo:RSCH.JK",
+  "updated_at": 1798730584352,
+  "bars": 799,
+  "start_ts": 1693180800000,
+  "end_ts": 1798588800000
+}

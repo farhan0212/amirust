@@ -1,0 +1,18 @@
+{
+  "instrument": {
+    "symbol": "AYLS",
+    "name": "PT Arkayana Lestari Grup Tbk",
+    "exchange": "IDX",
+    "currency": "IDR",
+    "tz": "Asia/Jakarta",
+    "lot_size": 100,
+    "tick_size": 1.0,
+    "use_idx_tick_bands": true
+  },
+  "adjusted": true,
+  "source": "yahoo:AYLS.JK",
+  "updated_at": 1798730584352,
+  "bars": 1657,
+  "start_ts": 1581465600000,
+  "end_ts": 1798588800000
+}

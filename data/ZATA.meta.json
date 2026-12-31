@@ -1,0 +1,18 @@
+{
+  "instrument": {
+    "symbol": "ZATA",
+    "name": "PT Bersama Zatta Jaya Tbk",
+    "exchange": "IDX",
+    "currency": "IDR",
+    "tz": "Asia/Jakarta",
+    "lot_size": 100,
+    "tick_size": 1.0,
+    "use_idx_tick_bands": true
+  },
+  "adjusted": true,
+  "source": "yahoo:ZATA.JK",
+  "updated_at": 1798730584352,
+  "bars": 988,
+  "start_ts": 1668038400000,
+  "end_ts": 1798588800000
+}

@@ -1,0 +1,18 @@
+{
+  "instrument": {
+    "symbol": "HAJJ",
+    "name": "PT Arsy Buana Travelindo Tbk",
+    "exchange": "IDX",
+    "currency": "IDR",
+    "tz": "Asia/Jakarta",
+    "lot_size": 100,
+    "tick_size": 1.0,
+    "use_idx_tick_bands": true
+  },
+  "adjusted": true,
+  "source": "yahoo:HAJJ.JK",
+  "updated_at": 1798730584352,
+  "bars": 887,
+  "start_ts": 1680652800000,
+  "end_ts": 1798588800000
+}

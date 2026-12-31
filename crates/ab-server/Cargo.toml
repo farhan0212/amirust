@@ -1,0 +1,22 @@
+[package]
+name = "ab-server"
+version.workspace = true
+edition.workspace = true
+
+[[bin]]
+name = "amirust-server"
+path = "src/main.rs"
+
+[dependencies]
+ab-core = { path = "../ab-core" }
+ab-data = { path = "../ab-data" }
+ab-engine = { path = "../ab-engine" }
+ab-strategy = { path = "../ab-strategy" }
+ab-indicators = { path = "../ab-indicators" }
+ab-optimize = { path = "../ab-optimize" }
+ab-report = { path = "../ab-report" }
+axum = "0.7"
+tokio = { version = "1", features = ["rt-multi-thread", "macros", "net", "signal"] }
+tower-http = { version = "0.5", features = ["fs"] }
+serde = { workspace = true }
+serde_json = { workspace = true }

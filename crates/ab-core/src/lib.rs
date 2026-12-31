@@ -1,0 +1,474 @@
+//! Tipe & utilitas inti AmiRust: bar, instrumen, waktu, konfigurasi backtest,
+//! dan manifest run untuk reproduksibilitas.
+
+use serde::{Deserialize, Serialize};
+use sha2::{Digest, Sha256};
+
+pub mod time {
+    //! Utilitas tanggal sederhana (tanpa dependensi eksternal).
+    //! Semua timestamp harian disimpan sebagai epoch milidetik UTC pukul 00:00.
+
+    /// Konversi tanggal sipil (y, m, d) menjadi jumlah hari sejak 1970-01-01.
+    pub fn days_from_civil(y: i64, m: i64, d: i64) -> i64 {
+        let y = if m <= 2 { y - 1 } else { y };
+        let era = if y >= 0 { y } else { y - 399 } / 400;
+        let yoe = y - era * 400;
+        let mp = (m + 9) % 12;
+        let doy = (153 * mp + 2) / 5 + d - 1;
+        let doe = yoe * 365 + yoe / 4 - yoe / 100 + doy;
+        era * 146097 + doe - 719468
+    }
+
+    /// Konversi jumlah hari sejak epoch menjadi (y, m, d).
+    pub fn civil_from_days(z: i64) -> (i64, i64, i64) {
+        let z = z + 719468;
+        let era = if z >= 0 { z } else { z - 146096 } / 146097;
+        let doe = z - era * 146097;
+        let yoe = (doe - doe / 1460 + doe / 36524 - doe / 146096) / 365;
+        let y = yoe + era * 400;
+        let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+        let mp = (5 * doy + 2) / 153;
+        let d = doy - (153 * mp + 2) / 5 + 1;
+        let m = if mp < 10 { mp + 3 } else { mp - 9 };
+        let y = if m <= 2 { y + 1 } else { y };
+        (y, m, d)
+    }
+
+    /// Parse tanggal fleksibel: `YYYY-MM-DD`, `YYYY/MM/DD`, `DD/MM/YYYY`,
+    /// `DD-MM-YYYY`, `YYYYMMDD`, atau dengan komponen waktu di belakangnya.
+    /// Mengembalikan epoch milidetik (UTC 00:00) atau `None` jika tidak valid.
+    pub fn parse_date_ms(input: &str) -> Option<i64> {
+        let s = input.trim().trim_matches('"').trim();
+        let date_part = s.split([' ', 'T']).next()?;
+        let nums: Vec<i64> = date_part
+            .split(|c: char| c == '-' || c == '/' || c == '.')
+            .filter(|p| !p.is_empty())
+            .map(|p| p.parse::<i64>().ok())
+            .collect::<Option<Vec<_>>>()?;
+
+        let (y, m, d) = match nums.as_slice() {
+            [y, m, d] => {
+                if *y > 9999 || *y < 100 {
+                    // format DD/MM/YYYY atau DD-MM-YYYY
+                    (*d, *m, *y)
+                } else {
+                    (*y, *m, *d)
+                }
+            }
+            _ => {
+                let compact: String = date_part.chars().filter(|c| c.is_ascii_digit()).collect();
+                if compact.len() == 8 {
+                    let y: i64 = compact[0..4].parse().ok()?;
+                    let m: i64 = compact[4..6].parse().ok()?;
+                    let d: i64 = compact[6..8].parse().ok()?;
+                    (y, m, d)
+                } else {
+                    return None;
+                }
+            }
+        };
+        if !(1..=12).contains(&m) || !(1..=31).contains(&d) || !(1900..=2200).contains(&y) {
+            return None;
+        }
+        Some(days_from_civil(y, m, d) * 86_400_000)
+    }
+
+    /// Format epoch milidetik menjadi `YYYY-MM-DD` (UTC).
+    pub fn format_date(ts_ms: i64) -> String {
+        let days = ts_ms.div_euclid(86_400_000);
+        let (y, m, d) = civil_from_days(days);
+        format!("{y:04}-{m:02}-{d:02}")
+    }
+
+    /// (tahun, bulan 1..12) dari epoch milidetik.
+    pub fn year_month(ts_ms: i64) -> (i64, i64) {
+        let days = ts_ms.div_euclid(86_400_000);
+        let (y, m, _) = civil_from_days(days);
+        (y, m)
+    }
+
+    /// Epoch sekarang dalam milidetik.
+    pub fn now_ms() -> i64 {
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_millis() as i64)
+            .unwrap_or(0)
+    }
+}
+
+/// Aturan tick size IDX berdasarkan pita harga.
+pub fn idx_tick_size(price: f64) -> f64 {
+    let p = price.abs();
+    if p < 200.0 {
+        1.0
+    } else if p < 500.0 {
+        2.0
+    } else if p < 2_000.0 {
+        5.0
+    } else if p < 5_000.0 {
+        10.0
+    } else {
+        25.0
+    }
+}
+
+/// Bulatkan harga ke tick terdekat (minimal satu tick).
+pub fn round_to_tick(price: f64, tick: f64) -> f64 {
+    if tick <= 0.0 || !price.is_finite() {
+        return price;
+    }
+    ((price / tick).round() * tick).max(tick)
+}
+
+/// Satu bar OHLCV harian. `ts` = epoch milidetik UTC pukul 00:00 tanggal bursa.
+#[derive(Clone, Copy, Debug, Serialize, Deserialize, PartialEq)]
+pub struct Bar {
+    pub ts: i64,
+    pub open: f64,
+    pub high: f64,
+    pub low: f64,
+    pub close: f64,
+    pub volume: f64,
+}
+
+/// Deret bar beserta metadata simbol & mode adjustment.
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct BarSeries {
+    pub symbol: String,
+    pub timeframe: String,
+    pub adjusted: bool,
+    pub bars: Vec<Bar>,
+}
+
+impl BarSeries {
+    pub fn new(symbol: impl Into<String>, adjusted: bool, bars: Vec<Bar>) -> Self {
+        Self {
+            symbol: symbol.into(),
+            timeframe: "1D".into(),
+            adjusted,
+            bars,
+        }
+    }
+
+    /// Hash SHA-256 kanonik atas bar (untuk run manifest).
+    pub fn content_hash(&self) -> String {
+        let mut h = Sha256::new();
+        h.update(self.symbol.as_bytes());
+        for b in &self.bars {
+            h.update(b.ts.to_le_bytes());
+            for v in [b.open, b.high, b.low, b.close, b.volume] {
+                h.update(v.to_bits().to_le_bytes());
+            }
+        }
+        hex(&h.finalize())
+    }
+
+    pub fn closes(&self) -> Vec<f64> {
+        self.bars.iter().map(|b| b.close).collect()
+    }
+
+    /// Filter rentang tanggal inklusif (opsional).
+    pub fn filter_range(&self, start: Option<i64>, end: Option<i64>) -> Self {
+        let bars = self
+            .bars
+            .iter()
+            .filter(|b| start.map_or(true, |s| b.ts >= s) && end.map_or(true, |e| b.ts <= e))
+            .copied()
+            .collect();
+        Self {
+            bars,
+            ..self.clone()
+        }
+    }
+}
+
+pub fn hex(bytes: &[u8]) -> String {
+    bytes.iter().map(|b| format!("{b:02x}")).collect()
+}
+
+pub fn sha256_hex(data: &[u8]) -> String {
+    let mut h = Sha256::new();
+    h.update(data);
+    hex(&h.finalize())
+}
+
+/// Instrumen yang diperdagangkan. Default mengikuti aturan IDX.
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct Instrument {
+    pub symbol: String,
+    pub name: Option<String>,
+    pub exchange: String,
+    pub currency: String,
+    pub tz: String,
+    pub lot_size: u32,
+    /// Tick size dasar; harga aktual dapat memakai pita tick IDX.
+    pub tick_size: f64,
+    pub use_idx_tick_bands: bool,
+}
+
+impl Instrument {
+    pub fn idx(symbol: impl Into<String>) -> Self {
+        Self {
+            symbol: symbol.into(),
+            name: None,
+            exchange: "IDX".into(),
+            currency: "IDR".into(),
+            tz: "Asia/Jakarta".into(),
+            lot_size: 100,
+            tick_size: 1.0,
+            use_idx_tick_bands: true,
+        }
+    }
+
+    pub fn tick_for_price(&self, price: f64) -> f64 {
+        if self.use_idx_tick_bands {
+            idx_tick_size(price)
+        } else {
+            self.tick_size
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum Side {
+    Buy,
+    Sell,
+}
+
+#[derive(Clone, Copy, Debug, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum ExecutionTiming {
+    /// Sinyal di close bar t dieksekusi di open bar t+1 (default, anti look-ahead).
+    NextOpen,
+    /// Sinyal di close bar t dieksekusi di close bar t+1.
+    NextClose,
+    /// Sinyal di close bar t dieksekusi di close bar t (dapat mengandung bias; dilabeli di UI).
+    SameClose,
+}
+
+impl Default for ExecutionTiming {
+    fn default() -> Self {
+        Self::NextOpen
+    }
+}
+
+/// Model komisi. Persentase dalam persen (0.15 = 0,15%).
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
+#[serde(tag = "type", rename_all = "snake_case")]
+pub enum CommissionModel {
+    None,
+    Percent {
+        buy_pct: f64,
+        sell_pct: f64,
+        #[serde(default)]
+        min_fee: f64,
+    },
+    Fixed {
+        per_trade: f64,
+    },
+    PerShare {
+        per_share: f64,
+        #[serde(default)]
+        min_fee: f64,
+    },
+}
+
+impl Default for CommissionModel {
+    fn default() -> Self {
+        // Preset IDX default: beli 0,15%, jual 0,25%.
+        Self::Percent {
+            buy_pct: 0.15,
+            sell_pct: 0.25,
+            min_fee: 0.0,
+        }
+    }
+}
+
+impl CommissionModel {
+    pub fn fee(&self, side: Side, price: f64, qty: f64) -> f64 {
+        let notional = price * qty;
+        let f = match self {
+            Self::None => 0.0,
+            Self::Percent {
+                buy_pct,
+                sell_pct,
+                min_fee,
+            } => {
+                let pct = match side {
+                    Side::Buy => *buy_pct,
+                    Side::Sell => *sell_pct,
+                };
+                (notional * pct / 100.0).max(*min_fee)
+            }
+            Self::Fixed { per_trade } => *per_trade,
+            Self::PerShare {
+                per_share,
+                min_fee,
+            } => (qty * per_share).max(*min_fee),
+        };
+        f.max(0.0)
+    }
+}
+
+/// Model slippage. Persentase dalam persen (0.1 = 0,1%); bps dalam basis poin.
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
+#[serde(tag = "type", rename_all = "snake_case")]
+pub enum SlippageModel {
+    None,
+    Percent { pct: f64 },
+    Ticks { ticks: f64 },
+    Bps { bps: f64 },
+}
+
+impl Default for SlippageModel {
+    fn default() -> Self {
+        Self::None
+    }
+}
+
+impl SlippageModel {
+    /// Geser harga fill merugikan sisi order.
+    pub fn adjust(&self, side: Side, price: f64, tick: f64) -> f64 {
+        let delta = match self {
+            Self::None => 0.0,
+            Self::Percent { pct } => price * pct / 100.0,
+            Self::Ticks { ticks } => ticks * tick,
+            Self::Bps { bps } => price * bps / 10_000.0,
+        };
+        match side {
+            Side::Buy => price + delta,
+            Side::Sell => (price - delta).max(0.0),
+        }
+    }
+}
+
+/// Model ukuran posisi. Untuk formula AFL-like, `PositionSize` dapat menimpa ini.
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
+#[serde(tag = "type", rename_all = "snake_case")]
+pub enum SizingModel {
+    FixedShares { shares: f64 },
+    FixedCapital { amount: f64 },
+    PercentEquity { pct: f64 },
+}
+
+impl Default for SizingModel {
+    fn default() -> Self {
+        Self::PercentEquity { pct: 100.0 }
+    }
+}
+
+/// Konfigurasi backtest lengkap. Default = preset IDX (modal Rp 100 juta, fee IDX).
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
+pub struct BacktestConfig {
+    #[serde(default = "default_cash")]
+    pub initial_cash: f64,
+    #[serde(default)]
+    pub commission: CommissionModel,
+    #[serde(default)]
+    pub slippage: SlippageModel,
+    #[serde(default)]
+    pub sizing: SizingModel,
+    #[serde(default)]
+    pub execution: ExecutionTiming,
+    #[serde(default = "default_true")]
+    pub close_at_end: bool,
+    /// Simbol benchmark (default IHSG / ^JKSE).
+    #[serde(default)]
+    pub benchmark: Option<String>,
+    /// Tingkat bebas risiko tahunan (desimal, 0.0 = 0%).
+    #[serde(default)]
+    pub risk_free_rate: f64,
+    /// Batas awal/akhir (epoch ms) dapat dikirim langsung dari server setelah parse tanggal.
+    #[serde(default)]
+    pub start: Option<i64>,
+    #[serde(default)]
+    pub end: Option<i64>,
+}
+
+fn default_cash() -> f64 {
+    100_000_000.0
+}
+fn default_true() -> bool {
+    true
+}
+
+impl Default for BacktestConfig {
+    fn default() -> Self {
+        Self {
+            initial_cash: default_cash(),
+            commission: CommissionModel::default(),
+            slippage: SlippageModel::default(),
+            sizing: SizingModel::default(),
+            execution: ExecutionTiming::default(),
+            close_at_end: true,
+            benchmark: Some("IHSG".into()),
+            risk_free_rate: 0.0,
+            start: None,
+            end: None,
+        }
+    }
+}
+
+/// Pilihan strategi: bawaan (nama + parameter) atau formula AFL-like.
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+pub enum StrategySelection {
+    Builtin {
+        name: String,
+        #[serde(default)]
+        params: serde_json::Value,
+    },
+    Formula {
+        code: String,
+        /// Nilai parameter `Optimize()`/`Param()` yang dipakai saat evaluasi.
+        /// Kosong = pakai nilai default di formula. Disimpan di manifest agar
+        /// hasil optimasi reproducible.
+        #[serde(default)]
+        params: std::collections::BTreeMap<String, f64>,
+    },
+}
+
+impl StrategySelection {
+    pub fn label(&self) -> String {
+        match self {
+            Self::Builtin { name, .. } => name.clone(),
+            Self::Formula { .. } => "formula".into(),
+        }
+    }
+}
+
+/// Manifest run untuk reproduksibilitas.
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct RunManifest {
+    pub id: String,
+    pub created_at: i64,
+    pub engine_version: String,
+    pub app_version: String,
+    pub symbol: String,
+    pub instrument: Instrument,
+    pub bars_hash: String,
+    pub bars_count: usize,
+    pub start_ts: i64,
+    pub end_ts: i64,
+    pub adjusted: bool,
+    pub data_source: Option<String>,
+    pub strategy: StrategySelection,
+    pub config: BacktestConfig,
+    pub benchmark_symbol: Option<String>,
+    pub benchmark_hash: Option<String>,
+}
+
+impl RunManifest {
+    pub fn compute_id(&self) -> String {
+        let basis = serde_json::json!({
+            "engine_version": self.engine_version,
+            "symbol": self.symbol,
+            "bars_hash": self.bars_hash,
+            "strategy": self.strategy,
+            "config": self.config,
+            "benchmark_hash": self.benchmark_hash,
+        });
+        sha256_hex(basis.to_string().as_bytes())
+    }
+}

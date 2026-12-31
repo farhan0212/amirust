@@ -1,0 +1,6 @@
+[package]
+name = "ab-indicators"
+version.workspace = true
+edition.workspace = true
+
+[dependencies]

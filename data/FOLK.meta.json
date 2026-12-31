@@ -1,0 +1,18 @@
+{
+  "instrument": {
+    "symbol": "FOLK",
+    "name": "PT Multi Garam Utama Tbk",
+    "exchange": "IDX",
+    "currency": "IDR",
+    "tz": "Asia/Jakarta",
+    "lot_size": 100,
+    "tick_size": 1.0,
+    "use_idx_tick_bands": true
+  },
+  "adjusted": true,
+  "source": "yahoo:FOLK.JK",
+  "updated_at": 1798730584352,
+  "bars": 813,
+  "start_ts": 1691366400000,
+  "end_ts": 1798588800000
+}

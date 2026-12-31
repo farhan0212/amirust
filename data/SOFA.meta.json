@@ -1,0 +1,18 @@
+{
+  "instrument": {
+    "symbol": "SOFA",
+    "name": "PT Solusi Environment Asia Tbk",
+    "exchange": "IDX",
+    "currency": "IDR",
+    "tz": "Asia/Jakarta",
+    "lot_size": 100,
+    "tick_size": 1.0,
+    "use_idx_tick_bands": true
+  },
+  "adjusted": true,
+  "source": "yahoo:SOFA.JK",
+  "updated_at": 1798730584352,
+  "bars": 1561,
+  "start_ts": 1594080000000,
+  "end_ts": 1798588800000
+}

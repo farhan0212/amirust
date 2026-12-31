@@ -1,0 +1,18 @@
+{
+  "instrument": {
+    "symbol": "SDPC",
+    "name": "PT Millennium Pharmacon International Tbk",
+    "exchange": "IDX",
+    "currency": "IDR",
+    "tz": "Asia/Jakarta",
+    "lot_size": 100,
+    "tick_size": 1.0,
+    "use_idx_tick_bands": true
+  },
+  "adjusted": true,
+  "source": "yahoo:SDPC.JK",
+  "updated_at": 1798730584352,
+  "bars": 1686,
+  "start_ts": 1577923200000,
+  "end_ts": 1798588800000
+}

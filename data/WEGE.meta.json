@@ -1,0 +1,18 @@
+{
+  "instrument": {
+    "symbol": "WEGE",
+    "name": "PT Wijaya Karya Bangunan Gedung Tbk",
+    "exchange": "IDX",
+    "currency": "IDR",
+    "tz": "Asia/Jakarta",
+    "lot_size": 100,
+    "tick_size": 1.0,
+    "use_idx_tick_bands": true
+  },
+  "adjusted": true,
+  "source": "yahoo:WEGE.JK",
+  "updated_at": 1798730584352,
+  "bars": 1686,
+  "start_ts": 1577923200000,
+  "end_ts": 1798588800000
+}

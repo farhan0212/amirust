@@ -1,0 +1,18 @@
+{
+  "instrument": {
+    "symbol": "ENAK",
+    "name": "PT Champ Resto Indonesia Tbk",
+    "exchange": "IDX",
+    "currency": "IDR",
+    "tz": "Asia/Jakarta",
+    "lot_size": 100,
+    "tick_size": 1.0,
+    "use_idx_tick_bands": true
+  },
+  "adjusted": true,
+  "source": "yahoo:ENAK.JK",
+  "updated_at": 1798730584352,
+  "bars": 1172,
+  "start_ts": 1644278400000,
+  "end_ts": 1798588800000
+}

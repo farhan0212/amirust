@@ -1,0 +1,1214 @@
+//! Mesin backtest: simulasi event-driven single-symbol (bar harian) dengan
+//! eksekusi anti look-ahead, biaya realistis, ledger kas, dan metrik lengkap.
+
+use ab_core::{
+    time, BacktestConfig, Bar, BarSeries, CommissionModel, Instrument, RunManifest,
+    SizingModel, SlippageModel, StrategySelection, Side,
+};
+use ab_strategy::{SignalSet, StopKind, StopMode, StopSpec, ENGINE_VERSION};
+use serde::{Deserialize, Serialize};
+
+pub mod metrics;
+
+pub const APP_VERSION: &str = env!("CARGO_PKG_VERSION");
+
+#[derive(Debug, thiserror::Error)]
+pub enum EngineError {
+    #[error("data kosong")]
+    NoData,
+    #[error("strategi: {0}")]
+    Strategy(#[from] ab_strategy::StrategyError),
+    #[error("modal awal harus > 0")]
+    InvalidCapital,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct EquityPoint {
+    pub ts: i64,
+    pub equity: f64,
+    /// Drawdown relatif terhadap puncak (<= 0, fraksi).
+    pub drawdown: f64,
+    pub cash: f64,
+    pub position: f64,
+    pub close: f64,
+    pub benchmark: Option<f64>,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct Trade {
+    pub id: usize,
+    /// "long" atau "short"
+    pub side: String,
+    pub qty: f64,
+    pub entry_ts: i64,
+    pub exit_ts: i64,
+    pub entry_price: f64,
+    pub exit_price: f64,
+    /// PnL bersih setelah komisi (slippage sudah tercermin di harga entry/exit).
+    pub pnl: f64,
+    pub pnl_pct: f64,
+    pub commission: f64,
+    pub slippage: f64,
+    pub bars_held: usize,
+    pub exit_reason: String,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct OverlaySeries {
+    pub name: String,
+    pub values: Vec<Option<f64>>,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct MonthlyReturn {
+    pub year: i64,
+    pub month: i64,
+    pub ret: f64,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct YearlyReturn {
+    pub year: i64,
+    pub ret: f64,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct BacktestResult {
+    pub manifest: RunManifest,
+    pub metrics: metrics::Metrics,
+    pub equity_curve: Vec<EquityPoint>,
+    pub trades: Vec<Trade>,
+    pub monthly_returns: Vec<MonthlyReturn>,
+    pub yearly_returns: Vec<YearlyReturn>,
+    pub overlays: Vec<OverlaySeries>,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum PendingKind {
+    OpenLong,
+    OpenShort,
+    CloseLong,
+    CloseShort,
+}
+
+impl PendingKind {
+    fn is_open(self) -> bool {
+        matches!(self, Self::OpenLong | Self::OpenShort)
+    }
+}
+
+#[derive(Clone, Copy, Debug)]
+struct Pending {
+    kind: PendingKind,
+    hint_pct: Option<f64>,
+    hint_amount: Option<f64>,
+}
+
+#[derive(Clone, Debug)]
+struct OpenPos {
+    qty: f64, // magnitudo positif
+    side: Side,
+    entry_price: f64,
+    entry_ts: i64,
+    entry_commission: f64,
+    entry_slippage: f64,
+    entry_index: usize,
+}
+
+struct Sim<'a> {
+    cfg: &'a BacktestConfig,
+    inst: &'a Instrument,
+    cash: f64,
+    position_qty: f64, // bertanda: >0 long, <0 short
+    open: Option<OpenPos>,
+    trades: Vec<Trade>,
+    total_commission: f64,
+    total_slippage: f64,
+}
+
+impl<'a> Sim<'a> {
+    fn commission(&self, side: Side, price: f64, qty: f64) -> f64 {
+        self.cfg.commission.fee(side, price, qty)
+    }
+
+    fn fill_price(&self, side: Side, base: f64) -> f64 {
+        let tick = self.inst.tick_for_price(base);
+        let p = self.cfg.slippage.adjust(side, base, tick);
+        if p.is_finite() && p > 0.0 {
+            p
+        } else {
+            base
+        }
+    }
+
+    fn is_flat(&self) -> bool {
+        self.position_qty == 0.0
+    }
+
+    /// Hitung kuantitas (dibulatkan ke lot) untuk membuka posisi.
+    fn calc_qty(
+        &self,
+        fill_price: f64,
+        hint_pct: Option<f64>,
+        hint_amount: Option<f64>,
+    ) -> f64 {
+        let lot = if self.inst.lot_size > 0 {
+            self.inst.lot_size as f64
+        } else {
+            1.0
+        };
+        if fill_price <= 0.0 {
+            return 0.0;
+        }
+        // Prioritas: hint formula (PositionSize) > konfigurasi sizing.
+        if let Some(pct) = hint_pct {
+            let budget = self.cash * (pct / 100.0).max(0.0);
+            return self.qty_from_budget(budget, fill_price, lot);
+        }
+        if let Some(amount) = hint_amount {
+            return self.qty_from_budget(amount.max(0.0), fill_price, lot);
+        }
+        match &self.cfg.sizing {
+            SizingModel::FixedShares { shares } => {
+                let s = shares.max(0.0);
+                if s >= lot {
+                    (s / lot).floor() * lot
+                } else {
+                    s.floor()
+                }
+            }
+            SizingModel::FixedCapital { amount } => self.qty_from_budget(amount.max(0.0), fill_price, lot),
+            SizingModel::PercentEquity { pct } => {
+                self.qty_from_budget(self.cash * (pct / 100.0).max(0.0), fill_price, lot)
+            }
+        }
+    }
+
+    fn qty_from_budget(&self, budget: f64, fill_price: f64, lot: f64) -> f64 {
+        let mut qty = (budget / fill_price / lot).floor() * lot;
+        // Untuk order beli: pastikan total biaya (harga + komisi) <= kas.
+        // Asumsi side beli; untuk short pembukaan, kas bertambah sehingga longgar.
+        let mut guard = 0;
+        while qty > 0.0 && guard < 1_000_000 {
+            let fee = self.commission(Side::Buy, fill_price, qty);
+            if fill_price * qty + fee <= self.cash + 1e-6 {
+                break;
+            }
+            qty -= lot;
+            guard += 1;
+        }
+        qty.max(0.0)
+    }
+
+    fn open_position(
+        &mut self,
+        kind: PendingKind,
+        base: f64,
+        ts: i64,
+        bar_idx: usize,
+        hint_pct: Option<f64>,
+        hint_amount: Option<f64>,
+    ) {
+        if !self.is_flat() {
+            return;
+        }
+        let (side, sign) = match kind {
+            PendingKind::OpenLong => (Side::Buy, 1.0),
+            PendingKind::OpenShort => (Side::Sell, -1.0),
+            _ => return,
+        };
+        let fill = self.fill_price(side, base);
+        let qty = self.calc_qty(fill, hint_pct, hint_amount);
+        if qty <= 0.0 || !qty.is_finite() {
+            return;
+        }
+        let fee = self.commission(side, fill, qty);
+        let slip_cost = (fill - base).abs() * qty;
+        if side == Side::Buy {
+            let total = fill * qty + fee;
+            if total > self.cash + 1e-6 {
+                return; // tidak cukup kas
+            }
+            self.cash -= total;
+        } else {
+            self.cash += fill * qty - fee;
+        }
+        self.position_qty = sign * qty;
+        self.open = Some(OpenPos {
+            qty,
+            side,
+            entry_price: fill,
+            entry_ts: ts,
+            entry_commission: fee,
+            entry_slippage: slip_cost,
+            entry_index: bar_idx,
+        });
+        self.total_commission += fee;
+        self.total_slippage += slip_cost;
+    }
+
+    fn close_position(&mut self, base: f64, ts: i64, bar_idx: usize, reason: &str) {
+        let Some(op) = self.open.clone() else {
+            return;
+        };
+        if self.is_flat() {
+            return;
+        }
+        let close_side = match op.side {
+            Side::Buy => Side::Sell,
+            Side::Sell => Side::Buy,
+        };
+        let fill = self.fill_price(close_side, base);
+        let qty = op.qty;
+        let fee = self.commission(close_side, fill, qty);
+        let slip_cost = (fill - base).abs() * qty;
+        match op.side {
+            Side::Buy => {
+                // jual posisi long
+                self.cash += fill * qty - fee;
+            }
+            Side::Sell => {
+                // tutup short (beli kembali)
+                self.cash -= fill * qty + fee;
+            }
+        }
+        let gross = match op.side {
+            Side::Buy => (fill - op.entry_price) * qty,
+            Side::Sell => (op.entry_price - fill) * qty,
+        };
+        let commission = op.entry_commission + fee;
+        let pnl = gross - commission;
+        let denom = op.entry_price * qty;
+        let pnl_pct = if denom > 0.0 { pnl / denom } else { 0.0 };
+        self.trades.push(Trade {
+            id: self.trades.len() + 1,
+            side: match op.side {
+                Side::Buy => "long".into(),
+                Side::Sell => "short".into(),
+            },
+            qty,
+            entry_ts: op.entry_ts,
+            exit_ts: ts,
+            entry_price: op.entry_price,
+            exit_price: fill,
+            pnl: finite(pnl),
+            pnl_pct: finite(pnl_pct),
+            commission: finite(commission),
+            slippage: finite(op.entry_slippage + slip_cost),
+            bars_held: bar_idx.saturating_sub(op.entry_index),
+            exit_reason: reason.into(),
+        });
+        self.total_commission += fee;
+        self.total_slippage += slip_cost;
+        self.position_qty = 0.0;
+        self.open = None;
+    }
+
+    fn fill_pending(&mut self, p: Pending, base: f64, ts: i64, bar_idx: usize) {
+        match p.kind {
+            PendingKind::OpenLong | PendingKind::OpenShort => {
+                self.open_position(p.kind, base, ts, bar_idx, p.hint_pct, p.hint_amount)
+            }
+            PendingKind::CloseLong | PendingKind::CloseShort => {
+                self.close_position(base, ts, bar_idx, "signal")
+            }
+        }
+    }
+}
+
+fn finite(x: f64) -> f64 {
+    if x.is_finite() {
+        x
+    } else {
+        0.0
+    }
+}
+
+fn decide(sig: &SignalSet, t: usize, pos_qty: f64) -> Option<PendingKind> {
+    if pos_qty == 0.0 {
+        if sig.entry_long.get(t).copied().unwrap_or(false) {
+            Some(PendingKind::OpenLong)
+        } else if sig.entry_short.get(t).copied().unwrap_or(false) {
+            Some(PendingKind::OpenShort)
+        } else {
+            None
+        }
+    } else if pos_qty > 0.0 {
+        if sig.exit_long.get(t).copied().unwrap_or(false) {
+            Some(PendingKind::CloseLong)
+        } else {
+            None
+        }
+    } else if sig.exit_short.get(t).copied().unwrap_or(false) {
+        Some(PendingKind::CloseShort)
+    } else {
+        None
+    }
+}
+
+fn hint_at(sig: &SignalSet, t: usize) -> (Option<f64>, Option<f64>) {
+    let pct = sig
+        .position_pct
+        .as_ref()
+        .and_then(|v| v.get(t).copied())
+        .filter(|x| x.is_finite());
+    let amt = sig
+        .position_amount
+        .as_ref()
+        .and_then(|v| v.get(t).copied())
+        .filter(|x| x.is_finite());
+    (pct, amt)
+}
+
+fn delay_index(kind: PendingKind) -> usize {
+    match kind {
+        PendingKind::OpenLong => 0,
+        PendingKind::CloseLong => 1,
+        PendingKind::OpenShort => 2,
+        PendingKind::CloseShort => 3,
+    }
+}
+
+/// Harga eksekusi per sisi dari formula (BuyPrice/SellPrice/ShortPrice/CoverPrice),
+/// fallback ke harga timing engine bila tidak diset/tidak valid di bar tsb.
+fn price_for_kind(sig: &SignalSet, kind: PendingKind, t: usize, fallback: f64) -> f64 {
+    let arr = match kind {
+        PendingKind::OpenLong => &sig.buy_price,
+        PendingKind::CloseLong => &sig.sell_price,
+        PendingKind::OpenShort => &sig.short_price,
+        PendingKind::CloseShort => &sig.cover_price,
+    };
+    match arr.as_ref().and_then(|v| v.get(t).copied()) {
+        Some(p) if p.is_finite() && p > 0.0 => p,
+        _ => fallback,
+    }
+}
+
+/// Harga ekstrem sejak entry sampai bar SEBELUM `t` (tanpa look-ahead intraday).
+fn trailing_extreme(op: &OpenPos, bars: &[Bar], t: usize) -> f64 {
+    let mut ext = op.entry_price;
+    for j in op.entry_index..t.min(bars.len()) {
+        match op.side {
+            Side::Buy => {
+                if bars[j].high.is_finite() {
+                    ext = ext.max(bars[j].high);
+                }
+            }
+            Side::Sell => {
+                if bars[j].low.is_finite() {
+                    ext = ext.min(bars[j].low);
+                }
+            }
+        }
+    }
+    ext
+}
+
+/// Level harga stop pada bar `t` (None bila tidak aktif pada bar itu).
+fn stop_level(spec: &StopSpec, side: Side, entry: f64, extreme: f64, t: usize) -> Option<f64> {
+    let amt = spec.amount.get(t).copied()?;
+    if !amt.is_finite() || amt <= 0.0 {
+        return None;
+    }
+    let raw = match (spec.kind, spec.mode) {
+        (StopKind::Loss, StopMode::Percent) => match side {
+            Side::Buy => entry * (1.0 - amt / 100.0),
+            Side::Sell => entry * (1.0 + amt / 100.0),
+        },
+        (StopKind::Loss, StopMode::Point) => match side {
+            Side::Buy => entry - amt,
+            Side::Sell => entry + amt,
+        },
+        (StopKind::Profit, StopMode::Percent) => match side {
+            Side::Buy => entry * (1.0 + amt / 100.0),
+            Side::Sell => entry * (1.0 - amt / 100.0),
+        },
+        (StopKind::Profit, StopMode::Point) => match side {
+            Side::Buy => entry + amt,
+            Side::Sell => entry - amt,
+        },
+        (StopKind::Trailing, StopMode::Percent) => match side {
+            Side::Buy => extreme * (1.0 - amt / 100.0),
+            Side::Sell => extreme * (1.0 + amt / 100.0),
+        },
+        (StopKind::Trailing, StopMode::Point) => match side {
+            Side::Buy => extreme - amt,
+            Side::Sell => extreme + amt,
+        },
+        _ => return None,
+    };
+    if raw.is_finite() && raw > 0.0 {
+        Some(raw)
+    } else {
+        None
+    }
+}
+
+/// Cek apakah harga stop tersentuh pada bar. Gap melewati level -> fill di open;
+/// selain itu fill tepat di level stop. `protective=true`: stop di bawah (long)
+/// atau di atas (short); `false`: target profit.
+fn check_exit(side: Side, protective: bool, level: f64, bar: &Bar) -> Option<f64> {
+    match (side, protective) {
+        (Side::Buy, true) => {
+            if bar.open.is_finite() && bar.open <= level {
+                Some(bar.open)
+            } else if bar.low.is_finite() && bar.low <= level {
+                Some(level)
+            } else {
+                None
+            }
+        }
+        (Side::Buy, false) => {
+            if bar.open.is_finite() && bar.open >= level {
+                Some(bar.open)
+            } else if bar.high.is_finite() && bar.high >= level {
+                Some(level)
+            } else {
+                None
+            }
+        }
+        (Side::Sell, true) => {
+            if bar.open.is_finite() && bar.open >= level {
+                Some(bar.open)
+            } else if bar.high.is_finite() && bar.high >= level {
+                Some(level)
+            } else {
+                None
+            }
+        }
+        (Side::Sell, false) => {
+            if bar.open.is_finite() && bar.open <= level {
+                Some(bar.open)
+            } else if bar.low.is_finite() && bar.low <= level {
+                Some(level)
+            } else {
+                None
+            }
+        }
+    }
+}
+
+/// Evaluasi semua stop aktif untuk posisi terbuka pada bar `t`.
+/// Urutan prioritas: stop protektif (loss/trailing; pilih level terketat yang
+/// tersentuh) -> target profit -> N-bar stop (exit di close).
+fn evaluate_stops(sig: &SignalSet, op: &OpenPos, bars: &[Bar], t: usize) -> Option<(f64, &'static str)> {
+    let bar = bars.get(t)?;
+    let ext = trailing_extreme(op, bars, t);
+
+    let mut best: Option<(f64, f64, &'static str)> = None;
+    for spec in &sig.directives.stops {
+        if !matches!(spec.kind, StopKind::Loss | StopKind::Trailing) {
+            continue;
+        }
+        let Some(level) = stop_level(spec, op.side, op.entry_price, ext, t) else {
+            continue;
+        };
+        let Some(base) = check_exit(op.side, true, level, bar) else {
+            continue;
+        };
+        let better = match &best {
+            None => true,
+            Some((bl, _, _)) => match op.side {
+                Side::Buy => level > *bl,
+                Side::Sell => level < *bl,
+            },
+        };
+        if better {
+            let reason = if spec.kind == StopKind::Loss {
+                "stop_loss"
+            } else {
+                "trailing_stop"
+            };
+            best = Some((level, base, reason));
+        }
+    }
+    if let Some((_, base, reason)) = best {
+        return Some((base, reason));
+    }
+
+    let mut bestp: Option<(f64, f64, &'static str)> = None;
+    for spec in &sig.directives.stops {
+        if spec.kind != StopKind::Profit {
+            continue;
+        }
+        let Some(level) = stop_level(spec, op.side, op.entry_price, ext, t) else {
+            continue;
+        };
+        let Some(base) = check_exit(op.side, false, level, bar) else {
+            continue;
+        };
+        let better = match &bestp {
+            None => true,
+            Some((bl, _, _)) => match op.side {
+                Side::Buy => level < *bl,
+                Side::Sell => level > *bl,
+            },
+        };
+        if better {
+            bestp = Some((level, base, "take_profit"));
+        }
+    }
+    if let Some((_, base, reason)) = bestp {
+        return Some((base, reason));
+    }
+
+    for spec in &sig.directives.stops {
+        if spec.kind == StopKind::NBar && spec.mode == StopMode::Bars {
+            let bars_n = spec.amount.get(t).copied().unwrap_or(f64::NAN);
+            if bars_n.is_finite() && bars_n >= 1.0 {
+                let held = t.saturating_sub(op.entry_index);
+                if held >= bars_n.round() as usize && bar.close.is_finite() && bar.close > 0.0 {
+                    return Some((bar.close, "nbar_stop"));
+                }
+            }
+        }
+    }
+    None
+}
+
+/// Jalankan backtest. `bars` diharapkan sudah difilter ke rentang tanggal yang diminta.
+pub fn run_backtest(
+    symbol: &str,
+    instrument: &Instrument,
+    bars: &[Bar],
+    strategy: &StrategySelection,
+    config: &BacktestConfig,
+    data_source: Option<String>,
+    adjusted: bool,
+    benchmark: Option<&BarSeries>,
+) -> Result<BacktestResult, EngineError> {
+    if bars.is_empty() {
+        return Err(EngineError::NoData);
+    }
+    if !(config.initial_cash > 0.0) || !config.initial_cash.is_finite() {
+        return Err(EngineError::InvalidCapital);
+    }
+    let n = bars.len();
+    let sig = ab_strategy::generate(strategy, bars)?;
+
+    // Direktif formula (SetOption/SetTradeDelays/ApplyStop) -> konfigurasi efektif.
+    let mut eff_cfg = config.clone();
+    let mut eff_inst = instrument.clone();
+    if let Some(eq) = sig.directives.initial_equity {
+        eff_cfg.initial_cash = eq;
+    }
+    if let Some(lot) = sig.directives.round_lot_size {
+        eff_inst.lot_size = lot;
+    }
+    if !(eff_cfg.initial_cash > 0.0) || !eff_cfg.initial_cash.is_finite() {
+        return Err(EngineError::InvalidCapital);
+    }
+    let delays: [usize; 4] = match sig.directives.trade_delays {
+        Some(d) => d,
+        None => match eff_cfg.execution {
+            ab_core::ExecutionTiming::SameClose => [0, 0, 0, 0],
+            _ => [1, 1, 1, 1],
+        },
+    };
+    let price_at_open = matches!(eff_cfg.execution, ab_core::ExecutionTiming::NextOpen);
+
+    let mut sim = Sim {
+        cfg: &eff_cfg,
+        inst: &eff_inst,
+        cash: eff_cfg.initial_cash,
+        position_qty: 0.0,
+        open: None,
+        trades: Vec::new(),
+        total_commission: 0.0,
+        total_slippage: 0.0,
+    };
+
+    let mut equity_curve: Vec<EquityPoint> = Vec::with_capacity(n);
+    let mut schedule: Vec<Vec<Pending>> = (0..n).map(|_| Vec::new()).collect();
+
+    for t in 0..n {
+        let bar = &bars[t];
+        // A. Eksekusi order yang dijadwalkan tiba pada bar ini.
+        let due = std::mem::take(&mut schedule[t]);
+        for p in due {
+            let fallback = if price_at_open { bar.open } else { bar.close };
+            let base = price_for_kind(&sig, p.kind, t, fallback);
+            if base.is_finite() && base > 0.0 {
+                sim.fill_pending(p, base, bar.ts, t);
+            }
+        }
+
+        // A2. Cek stop (ApplyStop) secara intraday pada bar ini, termasuk posisi
+        //     yang baru dibuka di open bar ini.
+        if let Some(op) = sim.open.clone() {
+            if let Some((base, reason)) = evaluate_stops(&sig, &op, bars, t) {
+                if base.is_finite() && base > 0.0 {
+                    sim.close_position(base, bar.ts, t, reason);
+                }
+            }
+        }
+
+        // B. Keputusan sinyal berdasarkan close bar t.
+        if let Some(kind) = decide(&sig, t, sim.position_qty) {
+            let (pct, amt) = hint_at(&sig, t);
+            let delay = delays[delay_index(kind)];
+            if delay == 0 {
+                let skip_last = t + 1 >= n && eff_cfg.close_at_end && kind.is_open();
+                if !skip_last {
+                    let base = price_for_kind(&sig, kind, t, bar.close);
+                    if base.is_finite() && base > 0.0 {
+                        sim.fill_pending(
+                            Pending { kind, hint_pct: pct, hint_amount: amt },
+                            base,
+                            bar.ts,
+                            t,
+                        );
+                    }
+                }
+            } else {
+                let target = t + delay;
+                if target < n {
+                    schedule[target].push(Pending { kind, hint_pct: pct, hint_amount: amt });
+                }
+            }
+        }
+
+        // C. Force close di bar terakhir (opsional).
+        if t + 1 == n && eff_cfg.close_at_end && !sim.is_flat() {
+            let base = bar.close;
+            if base.is_finite() && base > 0.0 {
+                sim.close_position(base, bar.ts, t, "end_of_data");
+            }
+        }
+
+        // D. Tandai ekuitas pada close bar t.
+        let equity = sim.cash + sim.position_qty * bar.close;
+        equity_curve.push(EquityPoint {
+            ts: bar.ts,
+            equity: finite(equity),
+            drawdown: 0.0,
+            cash: finite(sim.cash),
+            position: finite(sim.position_qty),
+            close: bar.close,
+            benchmark: None,
+        });
+    }
+
+    // Benchmark alignment (carry-forward close terakhir <= ts).
+    let bench_symbol = benchmark.map(|b| b.symbol.clone());
+    let bench_hash = benchmark.map(|b| b.content_hash());
+    if let Some(bench) = benchmark {
+        if !bench.bars.is_empty() {
+            let mut idx = 0usize;
+            let mut last: Option<f64> = None;
+            // cari base: close terakhir <= ts equity pertama
+            let first_ts = equity_curve[0].ts;
+            while idx < bench.bars.len() && bench.bars[idx].ts <= first_ts {
+                if bench.bars[idx].close.is_finite() {
+                    last = Some(bench.bars[idx].close);
+                }
+                idx += 1;
+            }
+            let base = last;
+            for p in equity_curve.iter_mut() {
+                while idx < bench.bars.len() && bench.bars[idx].ts <= p.ts {
+                    if bench.bars[idx].close.is_finite() {
+                        last = Some(bench.bars[idx].close);
+                    }
+                    idx += 1;
+                }
+                if let (Some(b), Some(l)) = (base, last) {
+                    if b > 0.0 {
+                        p.benchmark = Some(eff_cfg.initial_cash * l / b);
+                    }
+                }
+            }
+        }
+    }
+
+    // Drawdown per titik.
+    let mut peak = f64::NEG_INFINITY;
+    for p in equity_curve.iter_mut() {
+        if p.equity > peak {
+            peak = p.equity;
+        }
+        p.drawdown = if peak > 0.0 {
+            finite((p.equity / peak - 1.0).min(0.0))
+        } else {
+            0.0
+        };
+    }
+
+    let monthly_returns = compute_monthly(&equity_curve, eff_cfg.initial_cash);
+    let yearly_returns = compute_yearly(&equity_curve, eff_cfg.initial_cash);
+
+    let metrics = metrics::compute_metrics(
+        &equity_curve,
+        &sim.trades,
+        &eff_cfg,
+        bench_hash.as_ref().map(|_| benchmark).flatten(),
+        sim.total_commission,
+        sim.total_slippage,
+    );
+
+    // Overlays dari formula (NaN -> None).
+    let overlays: Vec<OverlaySeries> = sig
+        .series
+        .iter()
+        .map(|(name, vals)| OverlaySeries {
+            name: name.clone(),
+            values: (0..n)
+                .map(|i| vals.get(i).copied().filter(|x| x.is_finite()))
+                .collect(),
+        })
+        .collect();
+
+    // Manifest.
+    let series_meta = BarSeries {
+        symbol: symbol.to_string(),
+        timeframe: "1D".into(),
+        adjusted,
+        bars: bars.to_vec(),
+    };
+    let bars_hash = series_meta.content_hash();
+    let mut manifest = RunManifest {
+        id: String::new(),
+        created_at: time::now_ms(),
+        engine_version: ENGINE_VERSION.into(),
+        app_version: APP_VERSION.into(),
+        symbol: symbol.to_string(),
+        instrument: eff_inst.clone(),
+        bars_hash,
+        bars_count: n,
+        start_ts: bars[0].ts,
+        end_ts: bars[n - 1].ts,
+        adjusted,
+        data_source,
+        strategy: strategy.clone(),
+        config: eff_cfg.clone(),
+        benchmark_symbol: bench_symbol,
+        benchmark_hash: bench_hash,
+    };
+    manifest.id = manifest.compute_id();
+
+    Ok(BacktestResult {
+        manifest,
+        metrics,
+        equity_curve,
+        trades: sim.trades,
+        monthly_returns,
+        yearly_returns,
+        overlays,
+    })
+}
+
+fn compute_monthly(curve: &[EquityPoint], initial: f64) -> Vec<MonthlyReturn> {
+    let mut out = Vec::new();
+    let mut prev_equity = initial;
+    let mut current_key: Option<(i64, i64)> = None;
+    let mut last_equity = initial;
+    for p in curve {
+        let key = time::year_month(p.ts);
+        if current_key != Some(key) {
+            if let Some((y, m)) = current_key {
+                let ret = if prev_equity > 0.0 { last_equity / prev_equity - 1.0 } else { 0.0 };
+                out.push(MonthlyReturn { year: y, month: m, ret: finite(ret) });
+                prev_equity = last_equity;
+            }
+            current_key = Some(key);
+        }
+        last_equity = p.equity;
+    }
+    if let Some((y, m)) = current_key {
+        let ret = if prev_equity > 0.0 { last_equity / prev_equity - 1.0 } else { 0.0 };
+        out.push(MonthlyReturn { year: y, month: m, ret: finite(ret) });
+    }
+    out
+}
+
+fn compute_yearly(curve: &[EquityPoint], initial: f64) -> Vec<YearlyReturn> {
+    let mut out = Vec::new();
+    let mut prev_equity = initial;
+    let mut current_year: Option<i64> = None;
+    let mut last_equity = initial;
+    for p in curve {
+        let (y, _) = time::year_month(p.ts);
+        if current_year != Some(y) {
+            if let Some(py) = current_year {
+                let ret = if prev_equity > 0.0 { last_equity / prev_equity - 1.0 } else { 0.0 };
+                out.push(YearlyReturn { year: py, ret: finite(ret) });
+                prev_equity = last_equity;
+            }
+            current_year = Some(y);
+        }
+        last_equity = p.equity;
+    }
+    if let Some(y) = current_year {
+        let ret = if prev_equity > 0.0 { last_equity / prev_equity - 1.0 } else { 0.0 };
+        out.push(YearlyReturn { year: y, ret: finite(ret) });
+    }
+    out
+}
+
+/// Helper publik untuk menghitung komisi (dipakai test/CLI).
+pub fn commission_for(model: &CommissionModel, side: Side, price: f64, qty: f64) -> f64 {
+    model.fee(side, price, qty)
+}
+
+/// Helper publik untuk simulasi slippage.
+pub fn slippage_adjust(model: &SlippageModel, side: Side, price: f64, tick: f64) -> f64 {
+    model.adjust(side, price, tick)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use ab_core::{CommissionModel, ExecutionTiming};
+
+    fn bars_from_closes(closes: &[f64]) -> Vec<Bar> {
+        closes
+            .iter()
+            .enumerate()
+            .map(|(i, c)| Bar {
+                ts: (i as i64) * 86_400_000 + time::parse_date_ms("2020-01-01").unwrap(),
+                open: *c,
+                high: *c,
+                low: *c,
+                close: *c,
+                volume: 1_000_000.0,
+            })
+            .collect()
+    }
+
+    fn idx() -> Instrument {
+        Instrument::idx("TEST")
+    }
+
+    #[test]
+    fn buy_hold_accounting() {
+        let bars = bars_from_closes(&[100.0, 110.0, 120.0]);
+        let cfg = BacktestConfig {
+            initial_cash: 1_000_000.0,
+            commission: CommissionModel::None,
+            close_at_end: true,
+            benchmark: None,
+            ..Default::default()
+        };
+        let res = run_backtest(
+            "TEST",
+            &idx(),
+            &bars,
+            &StrategySelection::Builtin { name: "buy_hold".into(), params: serde_json::json!({}) },
+            &cfg,
+            None,
+            false,
+            None,
+        )
+        .unwrap();
+        // 1000000 / 100 = 10000 lembar -> 100 lot; beli di open bar 1 (110): 1000000/110=9090 -> 9000 lembar
+        // entry 110*9000=990000, sisa kas 10000; exit 120*9000=1080000; final 1090000.
+        assert_eq!(res.trades.len(), 1);
+        let tr = &res.trades[0];
+        assert_eq!(tr.side, "long");
+        assert!(tr.entry_price == 110.0);
+        assert!(tr.exit_price == 120.0);
+        assert!((res.equity_curve.last().unwrap().equity - 1_090_000.0).abs() < 1e-6);
+        assert!((res.metrics.total_return - 0.09).abs() < 1e-9);
+    }
+
+    #[test]
+    fn commission_and_slippage_make_loss() {
+        let bars = bars_from_closes(&[100.0, 100.0, 100.0, 100.0]);
+        let cfg = BacktestConfig {
+            initial_cash: 1_000_000.0,
+            commission: CommissionModel::Percent { buy_pct: 0.15, sell_pct: 0.25, min_fee: 0.0 },
+            slippage: SlippageModel::Percent { pct: 0.1 },
+            close_at_end: true,
+            benchmark: None,
+            ..Default::default()
+        };
+        let res = run_backtest(
+            "TEST",
+            &idx(),
+            &bars,
+            &StrategySelection::Builtin { name: "buy_hold".into(), params: serde_json::json!({}) },
+            &cfg,
+            None,
+            false,
+            None,
+        )
+        .unwrap();
+        assert!(res.trades[0].pnl < 0.0);
+        assert!(res.metrics.total_commission > 0.0);
+        assert!(res.metrics.total_slippage > 0.0);
+        // kas tidak negatif
+        assert!(res.equity_curve.iter().all(|p| p.cash >= -1e-6));
+    }
+
+    #[test]
+    fn no_lookahead_future_change_does_not_affect_past() {
+        let mut bars = vec![];
+        let base = 100.0;
+        let mut p = base;
+        for i in 0..60 {
+            p *= if i % 3 == 0 { 1.02 } else { 0.995 };
+            bars.push(Bar {
+                ts: (i as i64) * 86_400_000 + time::parse_date_ms("2020-01-01").unwrap(),
+                open: p,
+                high: p,
+                low: p,
+                close: p,
+                volume: 1_000_000.0,
+            });
+        }
+        let mut bars2 = bars.clone();
+        for b in bars2.iter_mut().skip(40) {
+            b.close *= 1.5;
+            b.open *= 1.5;
+        }
+        let strategy = StrategySelection::Builtin {
+            name: "sma_cross".into(),
+            params: serde_json::json!({"fast": 3, "slow": 7}),
+        };
+        let cfg = BacktestConfig {
+            close_at_end: false,
+            benchmark: None,
+            execution: ExecutionTiming::NextOpen,
+            ..Default::default()
+        };
+        let a = run_backtest("TEST", &idx(), &bars, &strategy, &cfg, None, false, None).unwrap();
+        let b = run_backtest("TEST", &idx(), &bars2, &strategy, &cfg, None, false, None).unwrap();
+        for i in 0..40 {
+            assert_eq!(a.equity_curve[i].equity, b.equity_curve[i].equity, "bar {i}");
+            assert_eq!(a.equity_curve[i].position, b.equity_curve[i].position, "pos {i}");
+        }
+    }
+
+    #[test]
+    fn short_profit_when_price_falls() {
+        let bars = bars_from_closes(&[100.0, 100.0, 90.0, 80.0]);
+        let cfg = BacktestConfig {
+            initial_cash: 1_000_000.0,
+            commission: CommissionModel::None,
+            close_at_end: true,
+            benchmark: None,
+            ..Default::default()
+        };
+        let strategy = StrategySelection::Formula {
+            code: "Short = Ref(C, 1) == 100 && BarIndex == 1; Cover = C <= 80;".into(),
+            params: Default::default(),
+        };
+        // Formula di atas memakai BarIndex yang tidak didukung DSL; gunakan builtin formula sederhana:
+        let _ = strategy;
+        let strategy = StrategySelection::Formula {
+            code: "Short = C >= 100; Cover = C <= 80;".into(),
+            params: Default::default(),
+        };
+        let res = run_backtest("TEST", &idx(), &bars, &strategy, &cfg, None, false, None).unwrap();
+        assert_eq!(res.trades.len(), 1);
+        assert_eq!(res.trades[0].side, "short");
+        assert!(res.trades[0].pnl > 0.0);
+    }
+
+    fn ohlc_bars(rows: &[(f64, f64, f64, f64)]) -> Vec<Bar> {
+        rows.iter()
+            .enumerate()
+            .map(|(i, (o, h, l, c))| Bar {
+                ts: time::parse_date_ms("2020-01-01").unwrap() + (i as i64) * 86_400_000,
+                open: *o,
+                high: *h,
+                low: *l,
+                close: *c,
+                volume: 1_000_000.0,
+            })
+            .collect()
+    }
+
+    fn no_cost_cfg() -> BacktestConfig {
+        BacktestConfig {
+            initial_cash: 1_000_000.0,
+            commission: CommissionModel::None,
+            close_at_end: true,
+            benchmark: None,
+            ..Default::default()
+        }
+    }
+
+    fn formula(code: &str) -> StrategySelection {
+        StrategySelection::Formula {
+            code: code.into(),
+            params: Default::default(),
+        }
+    }
+
+    fn run_f(code: &str, bars: &[Bar], cfg: &BacktestConfig) -> BacktestResult {
+        run_backtest("TEST", &idx(), bars, &formula(code), cfg, None, false, None).unwrap()
+    }
+
+    #[test]
+    fn apply_stop_loss_percent_fills_at_stop_price() {
+        let bars = ohlc_bars(&[
+            (10.0, 10.0, 10.0, 10.0),     // bar 0: sinyal Buy
+            (100.0, 102.0, 99.0, 101.0),  // bar 1: entry open 100, low 99 > stop 90
+            (95.0, 96.0, 85.0, 88.0),     // bar 2: low 85 <= 90 -> fill di 90
+            (88.0, 89.0, 87.0, 88.0),
+        ]);
+        let code = "Buy = BarIndex() == 0; Sell = 0; ApplyStop(stopTypeLoss, stopModePercent, 10, True);";
+        let res = run_f(code, &bars, &no_cost_cfg());
+        assert_eq!(res.trades.len(), 1);
+        let tr = &res.trades[0];
+        assert_eq!(tr.entry_price, 100.0);
+        assert_eq!(tr.exit_price, 90.0);
+        assert_eq!(tr.exit_reason, "stop_loss");
+        assert_eq!(tr.exit_ts, bars[2].ts);
+    }
+
+    #[test]
+    fn apply_stop_loss_gap_through_fills_at_open() {
+        let bars = ohlc_bars(&[
+            (10.0, 10.0, 10.0, 10.0),
+            (100.0, 102.0, 99.0, 101.0),
+            (85.0, 86.0, 80.0, 81.0), // gap di bawah stop 90 -> fill 85
+            (81.0, 82.0, 80.0, 81.0),
+        ]);
+        let code = "Buy = BarIndex() == 0; Sell = 0; ApplyStop(stopTypeLoss, stopModePercent, 10);";
+        let res = run_f(code, &bars, &no_cost_cfg());
+        assert_eq!(res.trades.len(), 1);
+        assert_eq!(res.trades[0].exit_price, 85.0);
+        assert_eq!(res.trades[0].exit_reason, "stop_loss");
+    }
+
+    #[test]
+    fn apply_stop_profit_and_trailing() {
+        let bars = ohlc_bars(&[
+            (10.0, 10.0, 10.0, 10.0),
+            (100.0, 101.0, 99.0, 100.0),
+            (101.0, 112.0, 100.0, 111.0), // high 112 >= target 110 -> fill 110
+            (111.0, 112.0, 110.0, 111.0),
+        ]);
+        let code = "Buy = BarIndex() == 0; Sell = 0; ApplyStop(stopTypeProfit, stopModePercent, 10);";
+        let res = run_f(code, &bars, &no_cost_cfg());
+        assert_eq!(res.trades.len(), 1);
+        assert!((res.trades[0].exit_price - 110.0).abs() < 1e-9);
+        assert_eq!(res.trades[0].exit_reason, "take_profit");
+
+        // Trailing 5%: extreme memakai high bar sebelumnya (bar1 high 110) -> stop 104.5.
+        let bars2 = ohlc_bars(&[
+            (10.0, 10.0, 10.0, 10.0),
+            (100.0, 110.0, 99.0, 108.0),
+            (108.0, 109.0, 103.0, 105.0), // low 103 <= 104.5 -> fill 104.5
+            (105.0, 106.0, 104.0, 105.0),
+        ]);
+        let code2 = "Buy = BarIndex() == 0; Sell = 0; ApplyStop(stopTypeTrailing, stopModePercent, 5);";
+        let res2 = run_f(code2, &bars2, &no_cost_cfg());
+        assert_eq!(res2.trades.len(), 1);
+        assert!((res2.trades[0].exit_price - 104.5).abs() < 1e-9);
+        assert_eq!(res2.trades[0].exit_reason, "trailing_stop");
+    }
+
+    #[test]
+    fn apply_stop_nbar_exits_at_close_after_n_bars() {
+        let bars = ohlc_bars(&[
+            (10.0, 10.0, 10.0, 10.0),
+            (100.0, 101.0, 99.0, 100.0), // entry bar 1, held 0
+            (101.0, 102.0, 100.0, 101.0), // held 1
+            (102.0, 103.0, 101.0, 102.0), // held 2 -> nbar exit di close 102
+            (103.0, 104.0, 102.0, 103.0),
+        ]);
+        let mut cfg = no_cost_cfg();
+        cfg.close_at_end = false;
+        let code = "Buy = BarIndex() == 0; Sell = 0; ApplyStop(stopTypeNBar, stopModeBars, 2);";
+        let res = run_f(code, &bars, &cfg);
+        assert_eq!(res.trades.len(), 1);
+        assert_eq!(res.trades[0].exit_reason, "nbar_stop");
+        assert_eq!(res.trades[0].exit_price, 102.0);
+        assert_eq!(res.trades[0].exit_ts, bars[3].ts);
+    }
+
+    #[test]
+    fn set_trade_delays_controls_execution_bar() {
+        let bars = ohlc_bars(&[
+            (10.0, 11.0, 9.5, 10.0),
+            (11.0, 12.0, 10.5, 11.5),
+            (20.0, 22.0, 19.0, 21.0),
+            (30.0, 32.0, 29.0, 31.0),
+            (40.0, 42.0, 39.0, 41.0),
+        ]);
+        let cfg = no_cost_cfg();
+        // Buy sinyal bar 0 + delay 2 -> fill open bar 2 (20); Sell sinyal bar 2 + delay 1 -> open bar 3 (30).
+        let code = "Buy = BarIndex() == 0; Sell = BarIndex() == 2; SetTradeDelays(2, 1, 0, 0);";
+        let res = run_f(code, &bars, &cfg);
+        assert_eq!(res.trades.len(), 1);
+        assert_eq!(res.trades[0].entry_price, 20.0);
+        assert_eq!(res.trades[0].exit_price, 30.0);
+        assert_eq!(res.trades[0].entry_ts, bars[2].ts);
+        assert_eq!(res.trades[0].exit_ts, bars[3].ts);
+
+        // Delay 0 = eksekusi di close bar sinyal.
+        let code0 = "Buy = BarIndex() == 0; Sell = BarIndex() == 2; SetTradeDelays(0, 0, 0, 0);";
+        let res0 = run_f(code0, &bars, &cfg);
+        assert_eq!(res0.trades.len(), 1);
+        assert_eq!(res0.trades[0].entry_price, 10.0);
+        assert_eq!(res0.trades[0].exit_price, 21.0);
+        assert_eq!(res0.trades[0].exit_ts, bars[2].ts);
+    }
+
+    #[test]
+    fn set_option_initial_equity_and_round_lot() {
+        let bars = ohlc_bars(&[
+            (10.0, 10.0, 10.0, 10.0),
+            (30.0, 30.0, 30.0, 30.0),
+            (30.0, 30.0, 30.0, 30.0),
+        ]);
+        let mut cfg = no_cost_cfg();
+        cfg.close_at_end = true;
+        let code = r#"Buy = BarIndex() == 0; Sell = 0; SetOption("InitialEquity", 5000000); SetOption("RoundLotSize", 1);"#;
+        let res = run_f(code, &bars, &cfg);
+        assert_eq!(res.trades.len(), 1);
+        assert_eq!(res.trades[0].qty, 166666.0); // floor(5.000.000 / 30) dengan lot 1
+        assert_eq!(res.manifest.config.initial_cash, 5_000_000.0);
+        assert_eq!(res.manifest.instrument.lot_size, 1);
+        assert!((res.metrics.total_return * 5_000_000.0 - res.trades[0].pnl).abs() < 1e-6);
+    }
+
+    #[test]
+    fn custom_buy_sell_price_arrays_are_used() {
+        let bars = ohlc_bars(&[
+            (10.0, 10.5, 9.0, 10.0),   // low[0] = 9
+            (15.0, 16.0, 14.0, 15.0),  // entry bar 1
+            (20.0, 22.0, 19.0, 21.0),  // sinyal Sell di close bar 2
+            (30.0, 35.0, 29.0, 31.0),  // exit bar 3, high 35
+            (40.0, 42.0, 39.0, 41.0),
+        ]);
+        let code = "Buy = BarIndex() == 0; Sell = BarIndex() == 2; BuyPrice = Ref(Low, 1); SellPrice = High;";
+        let res = run_f(code, &bars, &no_cost_cfg());
+        assert_eq!(res.trades.len(), 1);
+        assert_eq!(res.trades[0].entry_price, 9.0); // BuyPrice[1] = low[0]
+        assert_eq!(res.trades[0].exit_price, 35.0); // SellPrice[3] = high[3]
+    }
+
+    #[test]
+    fn stop_array_amount_and_short_stops() {
+        // Short entry bar 1 @100; stop loss 5% -> level 105; bar 2 high 106 -> fill 105.
+        let bars = ohlc_bars(&[
+            (100.0, 100.0, 100.0, 100.0),
+            (100.0, 101.0, 99.0, 100.0),
+            (102.0, 106.0, 101.0, 104.0),
+            (104.0, 105.0, 103.0, 104.0),
+        ]);
+        let code = "Short = BarIndex() == 0; Cover = 0; ApplyStop(stopTypeLoss, stopModePercent, 5);";
+        let res = run_f(code, &bars, &no_cost_cfg());
+        assert_eq!(res.trades.len(), 1);
+        assert_eq!(res.trades[0].side, "short");
+        assert!((res.trades[0].exit_price - 105.0).abs() < 1e-9);
+        assert_eq!(res.trades[0].exit_reason, "stop_loss");
+
+        // Amount array berbasis ATR: stop loss = 1 * ATR(2) poin di bawah entry.
+        let bars2 = ohlc_bars(&[
+            (10.0, 11.0, 9.0, 10.0),
+            (100.0, 101.0, 99.0, 100.0), // ATR(2) di bar 1.. pakai ATR(1)=2
+            (100.0, 100.5, 97.0, 98.0),  // low 97 -> stop di 100-2=98
+            (98.0, 99.0, 97.0, 98.0),
+        ]);
+        let code2 = "Buy = BarIndex() == 0; Sell = 0; atr = ATR(1); ApplyStop(stopTypeLoss, stopModePoint, atr);";
+        let res2 = run_f(code2, &bars2, &no_cost_cfg());
+        assert_eq!(res2.trades.len(), 1);
+        assert_eq!(res2.trades[0].exit_price, 98.0);
+        assert_eq!(res2.trades[0].exit_reason, "stop_loss");
+    }
+}

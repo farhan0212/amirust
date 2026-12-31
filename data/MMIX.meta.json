@@ -1,0 +1,18 @@
+{
+  "instrument": {
+    "symbol": "MMIX",
+    "name": "PT Multi Medika Internasional Tbk",
+    "exchange": "IDX",
+    "currency": "IDR",
+    "tz": "Asia/Jakarta",
+    "lot_size": 100,
+    "tick_size": 1.0,
+    "use_idx_tick_bands": true
+  },
+  "adjusted": true,
+  "source": "yahoo:MMIX.JK",
+  "updated_at": 1798730584352,
+  "bars": 970,
+  "start_ts": 1670284800000,
+  "end_ts": 1798588800000
+}

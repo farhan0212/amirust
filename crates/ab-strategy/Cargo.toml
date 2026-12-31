@@ -1,0 +1,11 @@
+[package]
+name = "ab-strategy"
+version.workspace = true
+edition.workspace = true
+
+[dependencies]
+ab-core = { path = "../ab-core" }
+ab-indicators = { path = "../ab-indicators" }
+serde = { workspace = true }
+serde_json = { workspace = true }
+thiserror = { workspace = true }

@@ -1,0 +1,18 @@
+{
+  "instrument": {
+    "symbol": "FLMC",
+    "name": "PT Falmaco Nonwoven Industri Tbk",
+    "exchange": "IDX",
+    "currency": "IDR",
+    "tz": "Asia/Jakarta",
+    "lot_size": 100,
+    "tick_size": 1.0,
+    "use_idx_tick_bands": true
+  },
+  "adjusted": true,
+  "source": "yahoo:FLMC.JK",
+  "updated_at": 1798730584352,
+  "bars": 1319,
+  "start_ts": 1625702400000,
+  "end_ts": 1798588800000
+}

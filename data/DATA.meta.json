@@ -1,0 +1,18 @@
+{
+  "instrument": {
+    "symbol": "DATA",
+    "name": "PT Remala Abadi Tbk",
+    "exchange": "IDX",
+    "currency": "IDR",
+    "tz": "Asia/Jakarta",
+    "lot_size": 100,
+    "tick_size": 1.0,
+    "use_idx_tick_bands": true
+  },
+  "adjusted": true,
+  "source": "yahoo:DATA.JK",
+  "updated_at": 1798730584352,
+  "bars": 635,
+  "start_ts": 1715040000000,
+  "end_ts": 1798588800000
+}

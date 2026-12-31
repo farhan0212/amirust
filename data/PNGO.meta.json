@@ -1,0 +1,18 @@
+{
+  "instrument": {
+    "symbol": "PNGO",
+    "name": "PT AEP Pinago Plantations Tbk",
+    "exchange": "IDX",
+    "currency": "IDR",
+    "tz": "Asia/Jakarta",
+    "lot_size": 100,
+    "tick_size": 1.0,
+    "use_idx_tick_bands": true
+  },
+  "adjusted": true,
+  "source": "yahoo:PNGO.JK",
+  "updated_at": 1798730584352,
+  "bars": 1526,
+  "start_ts": 1598832000000,
+  "end_ts": 1798588800000
+}

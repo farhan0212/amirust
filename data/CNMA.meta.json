@@ -1,0 +1,18 @@
+{
+  "instrument": {
+    "symbol": "CNMA",
+    "name": "PT Nusantara Sejahtera Raya Tbk",
+    "exchange": "IDX",
+    "currency": "IDR",
+    "tz": "Asia/Jakarta",
+    "lot_size": 100,
+    "tick_size": 1.0,
+    "use_idx_tick_bands": true
+  },
+  "adjusted": true,
+  "source": "yahoo:CNMA.JK",
+  "updated_at": 1798730584352,
+  "bars": 816,
+  "start_ts": 1690934400000,
+  "end_ts": 1798588800000
+}
