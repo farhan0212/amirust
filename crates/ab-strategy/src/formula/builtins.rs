@@ -55,6 +55,7 @@ fn map1(v: &Value, f: impl Fn(f64) -> f64) -> Value {
     match v {
         Value::Scalar(x) => Value::Scalar(f(*x)),
         Value::Series(a) => vs(a.iter().map(|x| f(*x)).collect()),
+        Value::Str(_) | Value::Object(_) => Value::Scalar(f64::NAN),
     }
 }
 
@@ -527,6 +528,7 @@ pub fn call_builtin(
             match &args[0] {
                 Value::Scalar(x) => Value::Scalar(*x),
                 Value::Series(a) => Value::Scalar(a.last().copied().unwrap_or(f64::NAN)),
+                Value::Str(_) | Value::Object(_) => Value::Scalar(f64::NAN),
             }
         }
         "BARINDEX" => {

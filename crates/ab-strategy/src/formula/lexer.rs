@@ -178,7 +178,7 @@ pub fn lex(src: &str) -> Result<Vec<Tok>, StrategyError> {
             ',' => TokKind::Comma,
             ';' => TokKind::Semi,
             '=' => TokKind::Assign,
-            '+' | '-' | '*' | '/' | '%' | '<' | '>' | '!' | '^' | '?' | ':' => {
+            '+' | '-' | '*' | '/' | '%' | '<' | '>' | '!' | '^' | '?' | ':' | '.' => {
                 TokKind::Op(c.to_string())
             }
             other => {

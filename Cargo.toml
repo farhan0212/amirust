@@ -24,6 +24,7 @@ thiserror = "1"
 sha2 = "0.10"
 csv = "1"
 ureq = { version = "2.10", default-features = false, features = ["tls"] }
+libloading = "0.8"
 
 [profile.release]
 opt-level = 3

@@ -40,6 +40,53 @@ pub struct Metrics {
     pub beta: Option<f64>,
     pub correlation: Option<f64>,
     pub risk_free_rate: f64,
+    #[serde(default)]
+    pub interest_earned: f64,
+    #[serde(default)]
+    pub interest_charged: f64,
+    // --- Metrik AmiBroker (T4.1) ---
+    #[serde(default)]
+    pub k_ratio: Option<f64>,
+    #[serde(default)]
+    pub ulcer_index: Option<f64>,
+    #[serde(default)]
+    pub ulcer_performance_index: Option<f64>,
+    #[serde(default)]
+    pub standard_error: Option<f64>,
+    #[serde(default)]
+    pub risk_reward_ratio: Option<f64>,
+    #[serde(default)]
+    pub risk_adjusted_return: Option<f64>,
+    #[serde(default)]
+    pub net_risk_adjusted_return: Option<f64>,
+    #[serde(default)]
+    pub recovery_factor: Option<f64>,
+    #[serde(default)]
+    pub payoff_ratio: Option<f64>,
+    #[serde(default)]
+    pub expectancy_pct: Option<f64>,
+    #[serde(default)]
+    pub sharpe_of_trades: Option<f64>,
+    #[serde(default)]
+    pub max_trade_drawdown: Option<f64>,
+    #[serde(default)]
+    pub max_consecutive_wins: usize,
+    #[serde(default)]
+    pub max_consecutive_losses: usize,
+    #[serde(default)]
+    pub avg_win_loss_ratio: Option<f64>,
+    #[serde(default)]
+    pub bars_in_largest_win: usize,
+    #[serde(default)]
+    pub bars_in_largest_loss: usize,
+}
+
+/// Statistik terpisah All / Long / Short.
+#[derive(Clone, Debug, Serialize, Deserialize, Default)]
+pub struct SplitMetrics {
+    pub all: Metrics,
+    pub long: Metrics,
+    pub short: Metrics,
 }
 
 fn opt(x: f64) -> Option<f64> {
@@ -304,5 +351,299 @@ pub fn compute_metrics(
     m.beta = beta;
     m.correlation = correlation;
     m.risk_free_rate = config.risk_free_rate;
+
+    // --- Metrik AmiBroker (T4.1) ---
+    // Regresi linear ekuitas terhadap indeks bar: slope & standard error residual.
+    let (slope, se) = linear_regression(&curve.iter().map(|p| p.equity).collect::<Vec<_>>());
+    m.standard_error = se.filter(|x| x.is_finite() && *x > 0.0);
+    m.k_ratio = match (slope, se) {
+        (Some(s), Some(e)) if e > 1e-12 => opt(s / e),
+        _ => None,
+    };
+    let dd_pct_sq: Vec<f64> = curve.iter().map(|p| (p.drawdown * 100.0).powi(2)).collect();
+    let ulcer = if dd_pct_sq.is_empty() {
+        0.0
+    } else {
+        (dd_pct_sq.iter().sum::<f64>() / dd_pct_sq.len() as f64).sqrt()
+    };
+    m.ulcer_index = opt(ulcer);
+    m.ulcer_performance_index = if ulcer > 1e-12 {
+        opt((cagr - config.risk_free_rate) / (ulcer / 100.0))
+    } else {
+        None
+    };
+    m.risk_reward_ratio = match (avg_win, avg_loss) {
+        (Some(w), Some(l)) if l.abs() > 1e-12 => opt(w / l.abs()),
+        _ => None,
+    };
+    m.payoff_ratio = m.risk_reward_ratio;
+    m.avg_win_loss_ratio = m.risk_reward_ratio;
+    m.risk_adjusted_return = if exposure > 1e-12 { opt(cagr / exposure) } else { None };
+    let net_ret = if initial > 0.0 {
+        (realized_pnl - total_commission - total_slippage) / initial
+    } else {
+        0.0
+    };
+    m.net_risk_adjusted_return = if exposure > 1e-12 { opt(net_ret / exposure) } else { None };
+    let max_dd_abs = max_drawdown * initial;
+    m.recovery_factor = if max_dd_abs > 1e-12 {
+        opt(realized_pnl / max_dd_abs)
+    } else {
+        None
+    };
+    m.expectancy_pct = if initial > 0.0 { opt(expectancy / initial) } else { None };
+    // Sharpe of trades: mean/std PnL trade * sqrt(252 / avg_bars_per_trade).
+    let pnls: Vec<f64> = trades.iter().map(|t| t.pnl).collect();
+    let mean_p = mean(&pnls);
+    let sd_p = var(&pnls, mean_p).sqrt();
+    m.sharpe_of_trades = if sd_p > 1e-12 && avg_holding_bars > 0.0 {
+        opt(mean_p / sd_p * (TRADING_DAYS / avg_holding_bars).sqrt())
+    } else {
+        None
+    };
+    m.max_trade_drawdown = trades.iter().map(|t| t.pnl).fold(None, |a, b| {
+        Some(a.map_or(b.min(0.0), |x: f64| x.min(b).min(0.0)))
+    }).map(|x| x.abs());
+    // Consecutive wins/losses.
+    let (mut cw, mut cl, mut mw, mut ml) = (0usize, 0usize, 0usize, 0usize);
+    for t in trades {
+        if t.pnl > 0.0 {
+            cw += 1;
+            cl = 0;
+            mw = mw.max(cw);
+        } else if t.pnl < 0.0 {
+            cl += 1;
+            cw = 0;
+            ml = ml.max(cl);
+        } else {
+            cw = 0;
+            cl = 0;
+        }
+    }
+    m.max_consecutive_wins = mw;
+    m.max_consecutive_losses = ml;
+    if let Some(best) = trades.iter().max_by(|a, b| a.pnl.total_cmp(&b.pnl)) {
+        m.bars_in_largest_win = best.bars_held;
+    }
+    if let Some(worst) = trades.iter().min_by(|a, b| a.pnl.total_cmp(&b.pnl)) {
+        m.bars_in_largest_loss = worst.bars_held;
+    }
     m
+}
+
+/// Regresi linear y = a + b*x dengan x = 0..n-1. Mengembalikan (slope, standard_error_residual).
+fn linear_regression(ys: &[f64]) -> (Option<f64>, Option<f64>) {
+    let n = ys.len();
+    if n < 2 {
+        return (None, None);
+    }
+    let xs: Vec<f64> = (0..n).map(|i| i as f64).collect();
+    let mx = mean(&xs);
+    let my = mean(ys);
+    let mut sxx = 0.0;
+    let mut sxy = 0.0;
+    for i in 0..n {
+        sxx += (xs[i] - mx) * (xs[i] - mx);
+        sxy += (xs[i] - mx) * (ys[i] - my);
+    }
+    if sxx <= 1e-18 {
+        return (None, None);
+    }
+    let slope = sxy / sxx;
+    let intercept = my - slope * mx;
+    let sse: f64 = (0..n)
+        .map(|i| {
+            let r = ys[i] - (intercept + slope * xs[i]);
+            r * r
+        })
+        .sum();
+    let se = if n > 2 { (sse / (n as f64 - 2.0)).sqrt() } else { 0.0 };
+    (opt(slope), opt(se))
+}
+
+/// Hitung metrik All + Long + Short. Metrik Long/Short memakai kurva ekuitas
+/// yang sama dengan trade yang difilter berdasarkan sisi.
+pub fn compute_split_metrics(
+    curve: &[EquityPoint],
+    trades: &[Trade],
+    config: &BacktestConfig,
+    benchmark: Option<&BarSeries>,
+    total_commission: f64,
+    total_slippage: f64,
+) -> SplitMetrics {
+    let all = compute_metrics(curve, trades, config, benchmark, total_commission, total_slippage);
+    let long_trades: Vec<Trade> = trades.iter().filter(|t| t.side == "long").cloned().collect();
+    let short_trades: Vec<Trade> = trades.iter().filter(|t| t.side == "short").cloned().collect();
+    let lc: f64 = long_trades.iter().map(|t| t.commission).sum();
+    let sc: f64 = short_trades.iter().map(|t| t.commission).sum();
+    let long = compute_metrics(curve, &long_trades, config, benchmark, lc, 0.0);
+    let short = compute_metrics(curve, &short_trades, config, benchmark, sc, 0.0);
+    SplitMetrics { all, long, short }
+}
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use ab_core::time;
+
+    fn curve_from(equities: &[f64], positions: &[f64]) -> Vec<EquityPoint> {
+        let start = time::parse_date_ms("2020-01-01").unwrap();
+        let mut peak = f64::NEG_INFINITY;
+        equities
+            .iter()
+            .enumerate()
+            .map(|(i, e)| {
+                if *e > peak {
+                    peak = *e;
+                }
+                EquityPoint {
+                    ts: start + i as i64 * 86_400_000,
+                    equity: *e,
+                    drawdown: if peak > 0.0 { (*e / peak - 1.0).min(0.0) } else { 0.0 },
+                    cash: *e,
+                    position: positions.get(i).copied().unwrap_or(0.0),
+                    close: 1.0,
+                    benchmark: None,
+                }
+            })
+            .collect()
+    }
+
+    fn trade(pnl: f64, bars: usize, side: &str) -> Trade {
+        Trade {
+            id: 1,
+            side: side.into(),
+            qty: 1.0,
+            entry_ts: 0,
+            exit_ts: 0,
+            entry_price: 100.0,
+            exit_price: 100.0,
+            pnl,
+            pnl_pct: pnl / 100.0,
+            commission: 0.0,
+            slippage: 0.0,
+            bars_held: bars,
+            exit_reason: "signal".into(),
+            exit_reason_code: 1,
+            symbol: None,
+            leg_index: None,
+            leg_count: None,
+            avg_entry_price: None,
+        }
+    }
+
+    fn cfg() -> BacktestConfig {
+        BacktestConfig {
+            initial_cash: 100.0,
+            benchmark: None,
+            ..Default::default()
+        }
+    }
+
+    #[test]
+    fn ulcer_index_known_curve() {
+        let curve = curve_from(&[100.0, 90.0, 100.0], &[0.0, 0.0, 0.0]);
+        let m = compute_metrics(&curve, &[], &cfg(), None, 0.0, 0.0);
+        // dd_pct = 0, -10, 0 -> sqrt(100/3)
+        let expected = (100.0f64 / 3.0).sqrt();
+        assert!((m.ulcer_index.unwrap() - expected).abs() < 1e-6);
+    }
+
+    #[test]
+    fn k_ratio_and_standard_error_known_curve() {
+        let curve = curve_from(&[100.0, 110.0, 105.0, 120.0], &[0.0; 4]);
+        let m = compute_metrics(&curve, &[], &cfg(), None, 0.0, 0.0);
+        // slope = 5.5, se = sqrt(33.75), k = 5.5 / se
+        let se = 33.75f64.sqrt();
+        assert!((m.standard_error.unwrap() - se).abs() < 1e-6);
+        assert!((m.k_ratio.unwrap() - 5.5 / se).abs() < 1e-6);
+    }
+
+    #[test]
+    fn consecutive_wins_losses_and_largest_trade_bars() {
+        let curve = curve_from(&[100.0, 110.0], &[0.0, 0.0]);
+        let trades = vec![
+            trade(10.0, 2, "long"),
+            trade(20.0, 5, "long"),
+            trade(-5.0, 1, "long"),
+            trade(-10.0, 3, "long"),
+            trade(5.0, 4, "long"),
+        ];
+        let m = compute_metrics(&curve, &trades, &cfg(), None, 0.0, 0.0);
+        assert_eq!(m.max_consecutive_wins, 2);
+        assert_eq!(m.max_consecutive_losses, 2);
+        assert_eq!(m.bars_in_largest_win, 5);
+        assert_eq!(m.bars_in_largest_loss, 3);
+        assert!((m.max_trade_drawdown.unwrap() - 10.0).abs() < 1e-9);
+    }
+
+    #[test]
+    fn split_metrics_all_long_short() {
+        let curve = curve_from(&[100.0, 110.0], &[1.0, 0.0]);
+        let trades = vec![trade(10.0, 1, "long"), trade(-5.0, 1, "short")];
+        let s = compute_split_metrics(&curve, &trades, &cfg(), None, 0.0, 0.0);
+        assert_eq!(s.all.trades, 2);
+        assert_eq!(s.long.trades, 1);
+        assert_eq!(s.short.trades, 1);
+        assert!((s.long.realized_pnl - 10.0).abs() < 1e-9);
+        assert!((s.short.realized_pnl + 5.0).abs() < 1e-9);
+    }
+
+    #[test]
+    fn risk_reward_payoff_recovery_expectancy() {
+        let curve = curve_from(&[100.0, 90.0, 110.0], &[0.0; 3]);
+        let trades = vec![
+            trade(10.0, 1, "long"),
+            trade(20.0, 1, "long"),
+            trade(-5.0, 1, "long"),
+            trade(-10.0, 1, "long"),
+        ];
+        let m = compute_metrics(&curve, &trades, &cfg(), None, 0.0, 0.0);
+        // avg win 15, avg loss -7.5 -> ratio 2
+        assert!((m.risk_reward_ratio.unwrap() - 2.0).abs() < 1e-9);
+        assert!((m.payoff_ratio.unwrap() - 2.0).abs() < 1e-9);
+        assert!((m.avg_win_loss_ratio.unwrap() - 2.0).abs() < 1e-9);
+        // realized 15, max dd 10% of 100 = 10 -> recovery 1.5
+        assert!((m.recovery_factor.unwrap() - 1.5).abs() < 1e-9);
+        // expectancy 15/4 = 3.75 -> 3.75% of initial 100
+        assert!((m.expectancy_pct.unwrap() - 0.0375).abs() < 1e-9);
+    }
+
+    #[test]
+    fn sharpe_of_trades_known_numbers() {
+        let curve = curve_from(&[100.0, 110.0], &[0.0, 0.0]);
+        let trades = vec![
+            trade(10.0, 2, "long"),
+            trade(20.0, 5, "long"),
+            trade(-5.0, 1, "long"),
+            trade(-10.0, 3, "long"),
+            trade(5.0, 4, "long"),
+        ];
+        let m = compute_metrics(&curve, &trades, &cfg(), None, 0.0, 0.0);
+        // mean 4, sd sqrt(114), avg bars 3 -> 4/sqrt(114)*sqrt(252/3)
+        let expected = 4.0 / 114.0f64.sqrt() * (252.0f64 / 3.0).sqrt();
+        assert!((m.sharpe_of_trades.unwrap() - expected).abs() < 1e-6);
+    }
+
+    #[test]
+    fn risk_adjusted_and_net_adjusted_return() {
+        let curve = curve_from(&[100.0, 110.0, 115.0, 120.0], &[1.0, 1.0, 0.0, 0.0]);
+        let trades = vec![trade(10.0, 1, "long")];
+        let m = compute_metrics(&curve, &trades, &cfg(), None, 2.0, 1.0);
+        // exposure 0.5
+        assert!((m.exposure - 0.5).abs() < 1e-9);
+        assert!((m.risk_adjusted_return.unwrap() - m.cagr / 0.5).abs() < 1e-9);
+        // net = (10 - 2 - 1)/100 / 0.5 = 0.14
+        assert!((m.net_risk_adjusted_return.unwrap() - 0.14).abs() < 1e-9);
+    }
+
+    #[test]
+    fn ulcer_performance_index_uses_risk_free_rate() {
+        let curve = curve_from(&[100.0, 90.0, 100.0], &[0.0; 3]);
+        let mut c = cfg();
+        c.risk_free_rate = 0.05;
+        let m = compute_metrics(&curve, &[], &c, None, 0.0, 0.0);
+        let ui = (100.0f64 / 3.0).sqrt();
+        let expected = (m.cagr - 0.05) / (ui / 100.0);
+        assert!((m.ulcer_performance_index.unwrap() - expected).abs() < 1e-6);
+    }
 }

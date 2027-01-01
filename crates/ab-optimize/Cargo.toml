@@ -10,3 +10,4 @@ ab-strategy = { path = "../ab-strategy" }
 serde = { workspace = true }
 serde_json = { workspace = true }
 thiserror = { workspace = true }
+libloading = { workspace = true }

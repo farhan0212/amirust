@@ -253,6 +253,40 @@ impl Default for ExecutionTiming {
     }
 }
 
+/// Satu tier komisi bertingkat. `threshold` dibandingkan dengan nilai transaksi
+/// (notional) atau jumlah lembar bila `threshold_is_shares = true`.
+/// `min`/`max` adalah nominal rupiah.
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Default)]
+pub struct CommissionTier {
+    #[serde(default)]
+    pub threshold: f64,
+    #[serde(default)]
+    pub per_trade: f64,
+    #[serde(default)]
+    pub per_share: f64,
+    #[serde(default)]
+    pub pct: f64,
+    #[serde(default)]
+    pub min: Option<f64>,
+    #[serde(default)]
+    pub max: Option<f64>,
+    #[serde(default)]
+    pub threshold_is_shares: bool,
+}
+
+impl CommissionTier {
+    fn fee(&self, notional: f64, qty: f64) -> f64 {
+        let mut f = self.per_trade + qty * self.per_share + notional * self.pct / 100.0;
+        if let Some(m) = self.min {
+            f = f.max(m);
+        }
+        if let Some(m) = self.max {
+            f = f.min(m);
+        }
+        f.max(0.0)
+    }
+}
+
 /// Model komisi. Persentase dalam persen (0.15 = 0,15%).
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
 #[serde(tag = "type", rename_all = "snake_case")]
@@ -271,6 +305,14 @@ pub enum CommissionModel {
         per_share: f64,
         #[serde(default)]
         min_fee: f64,
+    },
+    /// Komisi bertingkat: maksimal 5 tier + default. Tier dengan `threshold`
+    /// tertinggi yang terpenuhi dipakai (tier urut naik); jika tidak ada, `default`.
+    Tiered {
+        #[serde(default)]
+        tiers: Vec<CommissionTier>,
+        #[serde(default)]
+        default: CommissionTier,
     },
 }
 
@@ -306,6 +348,22 @@ impl CommissionModel {
                 per_share,
                 min_fee,
             } => (qty * per_share).max(*min_fee),
+            Self::Tiered { tiers, default } => {
+                // Pilih tier dengan threshold tertinggi yang terpenuhi (tier
+                // diharapkan urut naik); jika tidak ada, pakai default.
+                let mut chosen: Option<&CommissionTier> = None;
+                for t in tiers.iter().take(5) {
+                    let met = if t.threshold_is_shares {
+                        qty >= t.threshold
+                    } else {
+                        notional >= t.threshold
+                    };
+                    if met {
+                        chosen = Some(t);
+                    }
+                }
+                chosen.unwrap_or(default).fee(notional, qty)
+            }
         };
         f.max(0.0)
     }
@@ -434,6 +492,164 @@ impl Default for PortfolioConfig {
     }
 }
 
+/// Jenis order eksekusi (T1.1). Default `Market` = perilaku lama.
+#[derive(Clone, Copy, Debug, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum OrderType {
+    Market,
+    Limit,
+    Stop,
+    StopLimit,
+}
+
+impl Default for OrderType {
+    fn default() -> Self {
+        Self::Market
+    }
+}
+
+impl OrderType {
+    pub fn from_code(code: f64) -> Option<Self> {
+        if !code.is_finite() {
+            return None;
+        }
+        match code.round() as i64 {
+            0 => Some(Self::Market),
+            1 => Some(Self::Limit),
+            2 => Some(Self::Stop),
+            3 => Some(Self::StopLimit),
+            _ => None,
+        }
+    }
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Market => "market",
+            Self::Limit => "limit",
+            Self::Stop => "stop",
+            Self::StopLimit => "stop_limit",
+        }
+    }
+}
+
+/// Masa berlaku order pending.
+#[derive(Clone, Copy, Debug, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum TimeInForce {
+    /// Hanya berlaku pada bar pertama yang eligible; sisa/expired dibatalkan.
+    Day,
+    /// Berlaku sampai terisi penuh, dibatalkan, atau melewati `max_pending_bars`.
+    Gtc,
+}
+
+impl Default for TimeInForce {
+    fn default() -> Self {
+        Self::Day
+    }
+}
+
+/// Status order pada `OrderRecord`.
+#[derive(Clone, Copy, Debug, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum OrderState {
+    Pending,
+    PartiallyFilled,
+    Filled,
+    Cancelled,
+    Expired,
+    Rejected,
+}
+
+impl OrderState {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Pending => "pending",
+            Self::PartiallyFilled => "partially_filled",
+            Self::Filled => "filled",
+            Self::Cancelled => "cancelled",
+            Self::Expired => "expired",
+            Self::Rejected => "rejected",
+        }
+    }
+}
+
+/// Konfigurasi eksekusi order realistis (opt-in). Semua field `#[serde(default)]`.
+/// `None` pada `BacktestConfig.order_execution` = perilaku market lama persis.
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
+pub struct OrderExecutionConfig {
+    /// Jenis order default semua sisi (dapat ditimpa per-sisi oleh formula).
+    #[serde(default)]
+    pub order_type: OrderType,
+    /// Masa berlaku order non-market.
+    #[serde(default)]
+    pub time_in_force: TimeInForce,
+    /// Batas partisipasi volume bar dalam persen (None/100 = tanpa batas).
+    #[serde(default)]
+    pub max_volume_pct: Option<f64>,
+    /// Minimum lembar yang boleh terisi dalam satu fill (di bawah ini tidak terisi).
+    #[serde(default)]
+    pub min_fill_qty: Option<f64>,
+    /// Izinkan partial fill (default false = qty penuh atau tidak terisi).
+    #[serde(default)]
+    pub allow_partial_fills: bool,
+    /// Batas umur order pending dalam bar sejak bar pertama eligible.
+    #[serde(default)]
+    pub max_pending_bars: Option<u32>,
+}
+
+impl Default for OrderExecutionConfig {
+    fn default() -> Self {
+        Self {
+            order_type: OrderType::Market,
+            time_in_force: TimeInForce::Day,
+            max_volume_pct: None,
+            min_fill_qty: None,
+            allow_partial_fills: false,
+            max_pending_bars: None,
+        }
+    }
+}
+
+/// Satu eksekusi (sebagian/seluruh) dari sebuah order.
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
+pub struct FillRecord {
+    pub ts: i64,
+    pub qty: f64,
+    pub price: f64,
+    pub commission: f64,
+    pub slippage: f64,
+}
+
+/// Jejak audit order (market/limit/stop/stop-limit) untuk UI, laporan, replay.
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
+pub struct OrderRecord {
+    pub id: usize,
+    /// Simbol (diisi pada backtest portofolio; None = single-symbol).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub symbol: Option<String>,
+    /// "buy" atau "sell" (sisi eksekusi order).
+    pub side: String,
+    /// "entry", "exit", "scale_in", "scale_out", "stop", "rotation", "end_of_data".
+    pub purpose: String,
+    pub order_type: OrderType,
+    pub state: OrderState,
+    /// Qty yang diminta (total target order).
+    pub qty: f64,
+    pub filled_qty: f64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub limit_price: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub stop_price: Option<f64>,
+    pub created_ts: i64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub last_fill_ts: Option<i64>,
+    #[serde(default)]
+    pub avg_fill_price: f64,
+    #[serde(default)]
+    pub fills: Vec<FillRecord>,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub reason: String,
+}
+
 /// Konfigurasi backtest lengkap. Default = preset IDX (modal Rp 100 juta, fee IDX).
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
 pub struct BacktestConfig {
@@ -463,6 +679,9 @@ pub struct BacktestConfig {
     /// Konfigurasi portofolio multi-simulasi (None = jalur single-symbol).
     #[serde(default)]
     pub portfolio: Option<PortfolioConfig>,
+    /// Konfigurasi order realistis (limit/stop/partial fill). None = market lama.
+    #[serde(default)]
+    pub order_execution: Option<OrderExecutionConfig>,
 }
 
 fn default_cash() -> f64 {
@@ -486,6 +705,7 @@ impl Default for BacktestConfig {
             start: None,
             end: None,
             portfolio: None,
+            order_execution: None,
         }
     }
 }
@@ -537,6 +757,9 @@ pub struct RunManifest {
     pub config: BacktestConfig,
     pub benchmark_symbol: Option<String>,
     pub benchmark_hash: Option<String>,
+    /// Peringatan diagnostik formula (mis. Foreign simbol tidak ditemukan).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub warnings: Vec<String>,
 }
 
 impl RunManifest {
@@ -633,6 +856,69 @@ mod tests {
         // Partial (field kosong) juga boleh dibaca: semua default.
         let p3: PortfolioConfig = serde_json::from_str("{}").unwrap();
         assert_eq!(p3, PortfolioConfig::default());
+    }
+
+    #[test]
+    fn tiered_commission_picks_first_matching_tier() {
+        let model = CommissionModel::Tiered {
+            tiers: vec![
+                CommissionTier { threshold: 0.0, pct: 0.1, ..Default::default() },
+                CommissionTier { threshold: 1_000_000.0, pct: 0.2, ..Default::default() },
+            ],
+            default: CommissionTier { per_trade: 5.0, ..Default::default() },
+        };
+        // notional 500.000 -> tier 1: 0.1% = 500
+        assert!((model.fee(Side::Buy, 100.0, 5_000.0) - 500.0).abs() < 1e-9);
+        // notional 2.000.000 -> tier 2: 0.2% = 4000
+        assert!((model.fee(Side::Buy, 100.0, 20_000.0) - 4_000.0).abs() < 1e-9);
+    }
+
+    #[test]
+    fn tiered_commission_applies_min_and_max() {
+        let model = CommissionModel::Tiered {
+            tiers: vec![CommissionTier {
+                threshold: 0.0,
+                pct: 0.1,
+                min: Some(100.0),
+                max: Some(1_000.0),
+                ..Default::default()
+            }],
+            default: CommissionTier::default(),
+        };
+        // notional 50.000 -> 0.1% = 50 < min 100 -> 100
+        assert!((model.fee(Side::Buy, 100.0, 500.0) - 100.0).abs() < 1e-9);
+        // notional 5.000.000 -> 0.1% = 5000 > max 1000 -> 1000
+        assert!((model.fee(Side::Buy, 100.0, 50_000.0) - 1_000.0).abs() < 1e-9);
+    }
+
+    #[test]
+    fn tiered_commission_by_shares() {
+        let model = CommissionModel::Tiered {
+            tiers: vec![
+                CommissionTier { threshold: 0.0, per_share: 0.01, threshold_is_shares: true, ..Default::default() },
+                CommissionTier { threshold: 1_000.0, per_share: 0.02, threshold_is_shares: true, ..Default::default() },
+            ],
+            default: CommissionTier::default(),
+        };
+        // qty 500 -> tier 1: 5
+        assert!((model.fee(Side::Buy, 100.0, 500.0) - 5.0).abs() < 1e-9);
+        // qty 2000 -> tier 2: 40
+        assert!((model.fee(Side::Buy, 100.0, 2_000.0) - 40.0).abs() < 1e-9);
+    }
+
+    #[test]
+    fn tiered_commission_serde_roundtrip() {
+        let model = CommissionModel::Tiered {
+            tiers: vec![CommissionTier { threshold: 0.0, pct: 0.15, min: Some(1.0), ..Default::default() }],
+            default: CommissionTier { per_trade: 2.0, ..Default::default() },
+        };
+        let json = serde_json::to_string(&model).unwrap();
+        let back: CommissionModel = serde_json::from_str(&json).unwrap();
+        assert_eq!(model, back);
+        // model lama tetap terbaca
+        let old: CommissionModel =
+            serde_json::from_str(r#"{"type":"percent","buy_pct":0.15,"sell_pct":0.25}"#).unwrap();
+        assert_eq!(old, CommissionModel::Percent { buy_pct: 0.15, sell_pct: 0.25, min_fee: 0.0 });
     }
 
     #[test]

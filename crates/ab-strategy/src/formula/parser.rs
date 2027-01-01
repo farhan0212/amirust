@@ -509,6 +509,17 @@ impl Parser {
             }
         }
         let e = self.parse_expr()?;
+        if matches!(self.peek().kind, TokKind::Assign) && matches!(e.kind, ExprKind::Member(_, _)) {
+            self.next();
+            let (line, col) = (e.line, e.col);
+            let rhs = self.parse_expr()?;
+            return Ok(Stmt::PropAssign {
+                target: e,
+                expr: rhs,
+                line,
+                col,
+            });
+        }
         Ok(Stmt::ExprStmt(e))
     }
 
@@ -678,22 +689,70 @@ impl Parser {
 
     fn parse_postfix(&mut self) -> Result<Expr, StrategyError> {
         let mut e = self.parse_primary()?;
-        while matches!(self.peek().kind, TokKind::LBracket) {
-            let (line, col) = self.cur();
-            self.next(); // [
-            let idx = self.parse_expr()?;
-            if !matches!(self.peek().kind, TokKind::RBracket) {
-                return Err(self.err_here(format!(
-                    "diharapkan ']' setelah indeks, ditemukan {}",
-                    self.tok_desc()
-                )));
+        loop {
+            if matches!(self.peek().kind, TokKind::LBracket) {
+                let (line, col) = self.cur();
+                self.next(); // [
+                let idx = self.parse_expr()?;
+                if !matches!(self.peek().kind, TokKind::RBracket) {
+                    return Err(self.err_here(format!(
+                        "diharapkan ']' setelah indeks, ditemukan {}",
+                        self.tok_desc()
+                    )));
+                }
+                self.next();
+                e = Expr {
+                    kind: ExprKind::Index(Box::new(e), Box::new(idx)),
+                    line,
+                    col,
+                };
+                continue;
             }
-            self.next();
-            e = Expr {
-                kind: ExprKind::Index(Box::new(e), Box::new(idx)),
-                line,
-                col,
-            };
+            if self.is_op(".") {
+                let (line, col) = self.cur();
+                self.next(); // .
+                let member = match self.next() {
+                    Tok { kind: TokKind::Ident(s), .. } => s,
+                    Tok { kind: TokKind::Num(v), .. } => format!("{}", v as i64),
+                    other => {
+                        return Err(err(other.line, other.col, "diharapkan nama properti/method setelah '.'"))
+                    }
+                };
+                if matches!(self.peek().kind, TokKind::LParen) {
+                    self.next(); // (
+                    let mut args = Vec::new();
+                    if matches!(self.peek().kind, TokKind::RParen) {
+                        self.next();
+                    } else {
+                        loop {
+                            args.push(self.parse_expr()?);
+                            match self.peek().kind {
+                                TokKind::Comma => { self.next(); }
+                                TokKind::RParen => { self.next(); break; }
+                                _ => {
+                                    return Err(self.err_here(format!(
+                                        "diharapkan ',' atau ')' dalam argumen method, ditemukan {}",
+                                        self.tok_desc()
+                                    )))
+                                }
+                            }
+                        }
+                    }
+                    e = Expr {
+                        kind: ExprKind::MethodCall(Box::new(e), member, args),
+                        line,
+                        col,
+                    };
+                } else {
+                    e = Expr {
+                        kind: ExprKind::Member(Box::new(e), member),
+                        line,
+                        col,
+                    };
+                }
+                continue;
+            }
+            break;
         }
         Ok(e)
     }

@@ -605,6 +605,8 @@
   onMount(async () => {
     window.addEventListener('keydown', onKeydown);
     window.addEventListener('hashchange', onHashChange);
+    window.addEventListener('amirust-menu-import', onMenuImport);
+    window.addEventListener('amirust-menu-export', onMenuExport);
     loadLocal();
     try {
       const [sp, sy, rn] = await Promise.all([api.getStrategies(), api.getSymbols(), api.getRuns()]);
@@ -624,9 +626,22 @@
     }
   });
 
+  function onMenuImport() {
+    showImport = true;
+  }
+  function onMenuExport() {
+    if (result?.manifest?.id) {
+      window.location.href = api.exportUrl(result.manifest.id, 'pdf');
+    } else {
+      toast('Belum ada hasil backtest untuk diekspor', 'info');
+    }
+  }
+
   onDestroy(() => {
     window.removeEventListener('keydown', onKeydown);
     window.removeEventListener('hashchange', onHashChange);
+    window.removeEventListener('amirust-menu-import', onMenuImport);
+    window.removeEventListener('amirust-menu-export', onMenuExport);
   });
 </script>
 

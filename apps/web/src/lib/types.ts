@@ -158,6 +158,24 @@ export interface Manifest {
   benchmark_hash: string | null;
 }
 
+export interface OrderRecord {
+  id: number;
+  symbol?: string | null;
+  side: string;
+  purpose: string;
+  order_type: string;
+  state: string;
+  qty: number;
+  filled_qty: number;
+  limit_price?: number | null;
+  stop_price?: number | null;
+  created_ts: number;
+  last_fill_ts?: number | null;
+  avg_fill_price: number;
+  fills: { ts: number; qty: number; price: number; commission: number; slippage: number }[];
+  reason: string;
+}
+
 export interface BacktestResult {
   manifest: Manifest;
   metrics: Metrics;
@@ -166,6 +184,8 @@ export interface BacktestResult {
   monthly_returns: MonthlyReturn[];
   yearly_returns: YearlyReturn[];
   overlays: OverlaySeries[];
+  orders?: OrderRecord[];
+  custom_metrics?: Record<string, number>;
 }
 
 export interface PortfolioConfig {
@@ -258,7 +278,8 @@ export type Objective =
   | 'calmar'
   | 'profit_factor'
   | 'expectancy'
-  | 'final_equity';
+  | 'final_equity'
+  | `custom:${string}`;
 
 export interface ParamRange {
   name: string;
@@ -306,6 +327,10 @@ export interface GridResult {
   start_ts: number;
   end_ts: number;
   min_trades: number;
+  engine?: string;
+  runs?: number;
+  max_eval?: number;
+  engine_options?: Record<string, number>;
 }
 
 export interface WalkForwardConfig {

@@ -5,12 +5,17 @@
 
 use ab_core::{Bar, BarSeries, StrategySelection};
 use ab_indicators as ta;
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
 use thiserror::Error;
 
+pub mod backtester;
 pub mod formula;
-pub use formula::{eval_formula_with_params, formula_params, FormulaParam};
+pub use formula::{
+    eval_formula_ctx, eval_formula_directives, eval_formula_with_params, eval_formula_with_params_ctx,
+    formula_params, Composite, FormulaParam, ObjectKind, ObjectVal, RunState, StaticVarValue, Value,
+};
+use std::collections::HashMap;
 
 pub const ENGINE_VERSION: &str = "0.1.0";
 
@@ -124,9 +129,45 @@ pub struct TradeDirectives {
     pub early_exit_fee_pct: f64,
     /// SetOption("DisableRuinStop", ...): nonaktifkan paksa-exit saat equity <= 0.
     pub disable_ruin_stop: bool,
+    /// SetOption("FuturesMode", ...): mode futures/margin. Default false.
+    pub futures_mode: bool,
+    /// SetOption("AccountMargin", ...): persen margin (100 = tanpa margin). Default 100.
+    pub account_margin: f64,
+    /// SetOption("MarginDeposit", ...): nominal margin per kontrak (0 = pakai AccountMargin).
+    pub margin_deposit: f64,
+    /// SetOption("PointValue", ...): nilai per poin futures. Default 1.
+    pub point_value: f64,
+    /// SetOption("TickSize", ...): ukuran tick (0 = pakai tick instrumen).
+    pub tick_size: f64,
+    /// SetOption("MinShares", ...): minimal lembar/kontrak entry.
+    pub min_shares: f64,
+    /// SetOption("MinPosValue", ...): minimal nilai posisi entry.
+    pub min_pos_value: f64,
+    /// SetOption("InterestRate", ...): bunga tahunan persen (kas & pinjaman margin).
+    pub interest_rate_pct: f64,
+    /// SetOption("CommissionMode", ...): 0=config, 1=percent, 2=per_share, 3=fixed.
+    pub commission_mode: Option<u8>,
+    /// SetOption("OrderType", ...): 0=Market, 1=Limit, 2=Stop, 3=StopLimit.
+    pub order_type: Option<u8>,
+    /// SetOption("TimeInForce", ...): 0=Day, 1=GTC.
+    pub time_in_force: Option<u8>,
+    /// SetOption("MaxVolumePercent", ...): batas partisipasi volume (%).
+    pub max_volume_pct: Option<f64>,
+    /// SetOption("MinFillQty", ...): minimum lembar per fill.
+    pub min_fill_qty: Option<f64>,
+    /// SetOption("AllowPartialFills", ...).
+    pub allow_partial_fills: Option<bool>,
+    /// SetOption("MaxPendingBars", ...): umur maksimum order pending (bar).
+    pub max_pending_bars: Option<u32>,
     pub stops: Vec<StopSpec>,
     /// Urutan evaluasi stop (kode alasan). Default = DEFAULT_STOP_PRECEDENCE.
     pub stop_precedence: [u8; 5],
+    /// OptimizerSetEngine("spso"|"trib"|"cmae"|<plugin>|"jsonl"). None = grid/smart default.
+    pub optimizer_engine: Option<String>,
+    /// OptimizerSetOption(nama, angka).
+    pub optimizer_options: BTreeMap<String, f64>,
+    /// OptimizerSetOption(nama, string).
+    pub optimizer_option_strings: BTreeMap<String, String>,
 }
 
 impl Default for TradeDirectives {
@@ -147,10 +188,49 @@ impl Default for TradeDirectives {
             early_exit_days: 0,
             early_exit_fee_pct: 0.0,
             disable_ruin_stop: false,
+            futures_mode: false,
+            account_margin: 100.0,
+            margin_deposit: 0.0,
+            point_value: 1.0,
+            tick_size: 0.0,
+            min_shares: 0.0,
+            min_pos_value: 0.0,
+            interest_rate_pct: 0.0,
+            commission_mode: None,
+            order_type: None,
+            time_in_force: None,
+            max_volume_pct: None,
+            min_fill_qty: None,
+            allow_partial_fills: None,
+            max_pending_bars: None,
             stops: Vec::new(),
             stop_precedence: DEFAULT_STOP_PRECEDENCE,
+            optimizer_engine: None,
+            optimizer_options: BTreeMap::new(),
+            optimizer_option_strings: BTreeMap::new(),
         }
     }
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct ExploreColumn {
+    pub name: String,
+    pub values: Vec<f64>,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct ExploreTextColumn {
+    pub name: String,
+    pub values: Vec<String>,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct PlotShape {
+    pub ts: i64,
+    pub bar: usize,
+    pub shape: f64,
+    pub color: f64,
+    pub price: f64,
 }
 
 #[derive(Clone, Debug)]
@@ -171,9 +251,33 @@ pub struct SignalSet {
     /// Penanda scaling dari formula (`ScaleIn`, `ScaleOut`), boolean series.
     pub scale_in: Option<Vec<bool>>,
     pub scale_out: Option<Vec<bool>>,
+    /// Jenis order per sisi (`BuyOrderType` dst.): 0=Market, 1=Limit, 2=Stop, 3=StopLimit.
+    pub buy_order_type: Option<Vec<f64>>,
+    pub sell_order_type: Option<Vec<f64>>,
+    pub short_order_type: Option<Vec<f64>>,
+    pub cover_order_type: Option<Vec<f64>>,
+    /// Harga limit/pemicu per sisi.
+    pub buy_limit_price: Option<Vec<f64>>,
+    pub buy_stop_price: Option<Vec<f64>>,
+    pub sell_limit_price: Option<Vec<f64>>,
+    pub sell_stop_price: Option<Vec<f64>>,
+    pub short_limit_price: Option<Vec<f64>>,
+    pub short_stop_price: Option<Vec<f64>>,
+    pub cover_limit_price: Option<Vec<f64>>,
+    pub cover_stop_price: Option<Vec<f64>>,
     pub directives: TradeDirectives,
     /// Deret variabel pengguna untuk overlay chart (boleh berisi NaN).
     pub series: BTreeMap<String, Vec<f64>>,
+    /// Variabel `Filter` untuk Scan/Explore.
+    pub filter: Option<Vec<bool>>,
+    /// Kolom tambahan hasil `AddColumn` (Explore).
+    pub columns: Vec<ExploreColumn>,
+    /// Kolom teks hasil `AddTextColumn` (Explore).
+    pub text_columns: Vec<ExploreTextColumn>,
+    /// Urutan sort `SetSortColumns`: (nama kolom, ascending).
+    pub sort_columns: Vec<(String, bool)>,
+    /// Marker `PlotShapes`.
+    pub plot_shapes: Vec<PlotShape>,
 }
 
 impl SignalSet {
@@ -191,8 +295,25 @@ impl SignalSet {
             cover_price: None,
             scale_in: None,
             scale_out: None,
+            buy_order_type: None,
+            sell_order_type: None,
+            short_order_type: None,
+            cover_order_type: None,
+            buy_limit_price: None,
+            buy_stop_price: None,
+            sell_limit_price: None,
+            sell_stop_price: None,
+            short_limit_price: None,
+            short_stop_price: None,
+            cover_limit_price: None,
+            cover_stop_price: None,
             directives: TradeDirectives::default(),
             series: BTreeMap::new(),
+            filter: None,
+            columns: Vec::new(),
+            text_columns: Vec::new(),
+            sort_columns: Vec::new(),
+            plot_shapes: Vec::new(),
         }
     }
 }
@@ -336,6 +457,22 @@ pub fn generate_symbol_signals(
     selection: &StrategySelection,
     series: &[BarSeries],
 ) -> Result<Vec<SymbolCandidate>, StrategyError> {
+    let mut run = RunState::default();
+    generate_symbol_signals_with_run(symbols, selection, series, &mut run)
+}
+
+/// Seperti `generate_symbol_signals`, tetapi state `RunState` (StaticVar*,
+/// AddToComposite, peringatan) dapat dibagi ke seluruh run dan diperiksa pemanggil.
+pub fn generate_symbol_signals_with_run(
+    symbols: &[String],
+    selection: &StrategySelection,
+    series: &[BarSeries],
+    run: &mut RunState,
+) -> Result<Vec<SymbolCandidate>, StrategyError> {
+    let mut fmap: HashMap<String, BarSeries> = HashMap::new();
+    for s in series {
+        fmap.insert(s.symbol.trim().to_ascii_uppercase(), s.clone());
+    }
     let mut out = Vec::new();
     for sym in symbols {
         let Some(s) = series.iter().find(|s| &s.symbol == sym) else {
@@ -348,7 +485,7 @@ pub fn generate_symbol_signals(
                 "data kosong untuk simbol {sym}"
             )));
         }
-        let signal = generate(selection, &s.bars)?;
+        let signal = generate_with_ctx(selection, sym, &s.bars, Some(&fmap), run)?;
         out.push(SymbolCandidate {
             symbol: sym.clone(),
             position_score: signal.position_score(),
@@ -356,6 +493,27 @@ pub fn generate_symbol_signals(
         });
     }
     Ok(out)
+}
+
+/// Evaluasi strategi satu simbol dengan konteks multi-simbol (Foreign/StaticVar/ATC).
+pub fn generate_with_ctx(
+    selection: &StrategySelection,
+    symbol: &str,
+    bars: &[Bar],
+    foreign: Option<&HashMap<String, BarSeries>>,
+    run: &mut RunState,
+) -> Result<SignalSet, StrategyError> {
+    match selection {
+        StrategySelection::Builtin { name, params } => {
+            run.action = if run.action <= 0.0 { 5.0 } else { run.action };
+            generate_builtin(name, params, bars)
+        }
+        StrategySelection::Formula { code, params } => {
+            let empty = HashMap::new();
+            let map = foreign.unwrap_or(&empty);
+            formula::eval_formula_with_params_ctx(code, symbol, bars, params, map, run)
+        }
+    }
 }
 
 pub fn generate(selection: &StrategySelection, bars: &[Bar]) -> Result<SignalSet, StrategyError> {
@@ -594,5 +752,74 @@ PositionSize = -50;"#;
             // Tanpa PositionScore, skor default 1.0 untuk semua kandidat.
             assert_eq!(c.position_score, 1.0);
         }
+    }
+
+    #[test]
+    fn order_directives_and_series_parsed() {
+        let bars = mk_bars(&[10.0, 11.0, 12.0, 13.0]);
+        let code = "SetOption(\"OrderType\", 1); SetOption(\"TimeInForce\", 1); \
+                    SetOption(\"MaxVolumePercent\", 10); SetOption(\"MinFillQty\", 100); \
+                    SetOption(\"AllowPartialFills\", 1); SetOption(\"MaxPendingBars\", 5); \
+                    Buy = BarIndex() == 0; BuyOrderType = 1; BuyLimitPrice = C; BuyStopPrice = C + 1;";
+        let sig = formula::eval_formula(code, &bars).unwrap();
+        assert_eq!(sig.directives.order_type, Some(1));
+        assert_eq!(sig.directives.time_in_force, Some(1));
+        assert_eq!(sig.directives.max_volume_pct, Some(10.0));
+        assert_eq!(sig.directives.min_fill_qty, Some(100.0));
+        assert_eq!(sig.directives.allow_partial_fills, Some(true));
+        assert_eq!(sig.directives.max_pending_bars, Some(5));
+        assert_eq!(sig.buy_order_type.as_ref().unwrap().len(), 4);
+        assert_eq!(sig.buy_limit_price.as_ref().unwrap()[0], 10.0);
+        assert_eq!(sig.buy_stop_price.as_ref().unwrap()[0], 11.0);
+        // Variabel order tidak boleh bocor jadi overlay chart.
+        assert!(!sig.series.contains_key("BUYORDERTYPE"));
+        assert!(!sig.series.contains_key("BUYLIMITPRICE"));
+    }
+
+    #[test]
+    fn order_directive_invalid_values_error() {
+        let bars = mk_bars(&[10.0, 11.0]);
+        let e1 = formula::eval_formula("SetOption(\"OrderType\", 9); Buy = 0;", &bars).unwrap_err();
+        assert!(e1.to_string().contains("OrderType"), "{e1}");
+        let e2 = formula::eval_formula("SetOption(\"TimeInForce\", 2); Buy = 0;", &bars).unwrap_err();
+        assert!(e2.to_string().contains("TimeInForce"), "{e2}");
+        let e3 = formula::eval_formula("SetOption(\"MaxVolumePercent\", 200); Buy = 0;", &bars).unwrap_err();
+        assert!(e3.to_string().contains("MaxVolumePercent"), "{e3}");
+    }
+}
+/// Deteksi apakah formula memakai fitur multi-simbol/state per-run yang
+/// membutuhkan akses data simbol lain (Foreign/SetForeign/AddToComposite/StaticVar).
+pub fn selection_needs_foreign(selection: &StrategySelection) -> bool {
+    match selection {
+        StrategySelection::Formula { code, .. } => {
+            let u = code.to_ascii_uppercase();
+            ["FOREIGN(", "SETFOREIGN", "STATICVAR", "ADDTOCOMPOSITE"]
+                .iter()
+                .any(|k| u.contains(k))
+        }
+        _ => false,
+    }
+}
+
+/// Formula memakai Custom Backtester untuk mode single-symbol (`actionBacktest`)?
+pub fn selection_uses_custom_backtest(selection: &StrategySelection) -> bool {
+    match selection {
+        StrategySelection::Formula { code, .. } => {
+            let u = code.to_ascii_uppercase();
+            u.contains("GETBACKTESTEROBJECT")
+                && (u.contains("ACTIONBACKTEST") || u.contains("STATUS(\"ACTION\")"))
+        }
+        _ => false,
+    }
+}
+
+/// Formula memakai Custom Backtester untuk mode portofolio (`actionPortfolio`)?
+pub fn selection_uses_custom_portfolio(selection: &StrategySelection) -> bool {
+    match selection {
+        StrategySelection::Formula { code, .. } => {
+            let u = code.to_ascii_uppercase();
+            u.contains("GETBACKTESTEROBJECT") && u.contains("ACTIONPORTFOLIO")
+        }
+        _ => false,
     }
 }

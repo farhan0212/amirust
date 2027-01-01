@@ -4,13 +4,16 @@
 use ab_core::{time, BacktestConfig, BarSeries, CommissionModel, ExecutionTiming, Instrument, PortfolioConfig, SizingModel, SlippageModel, StrategySelection};
 use ab_data::{default_data_dir, fetch_yahoo, parse_csv, Store, SymbolMeta};
 use ab_engine::portfolio::run_backtest_portfolio;
-use ab_engine::run_backtest;
+use ab_engine::run_backtest_with_series;
 use ab_optimize::{
-    grid_search, monte_carlo, walk_forward, MonteCarloConfig, MonteCarloMethod, Objective,
+    monte_carlo, walk_forward, MonteCarloConfig, MonteCarloMethod, Objective,
     ParamRange, WalkForwardConfig,
 };
-use ab_report::{equity_csv, report_html, report_json, trades_csv};
-use ab_strategy::{generate_symbol_signals, list_strategies};
+use ab_report::{equity_csv, orders_csv, report_html, report_json, report_pdf, trades_csv};
+use ab_strategy::{
+    generate_symbol_signals_with_run, generate_with_ctx, list_strategies,
+    selection_needs_foreign, RunState,
+};
 use serde_json::json;
 use std::env;
 use std::fs;
@@ -52,6 +55,8 @@ fn main() -> ExitCode {
         }
         Some("backtest") => cmd_backtest(&store, &args[1..]),
         Some("backtest-universe") => cmd_backtest_universe(&store, &args[1..]),
+        Some("scan") => cmd_scan_explore(&store, &args[1..], false),
+        Some("explore") => cmd_scan_explore(&store, &args[1..], true),
         Some("optimize") => cmd_optimize(&store, &args[1..]),
         Some("walkforward") => cmd_walkforward(&store, &args[1..]),
         Some("montecarlo") => cmd_montecarlo(&store, &args[1..]),
@@ -115,7 +120,10 @@ Pemakaian:
   amirust montecarlo --run <RUN_ID> [--runs 1000] [--seed 42]
       [--method daily_returns|trade_bootstrap] [--horizon N] [--json]
 
-  amirust export <RUN_ID> [--format html|csv|equity_csv|json] [--out <FILE>]
+  amirust scan --symbols A,B --code "...";  amirust explore --symbols A,B --code-file f.afl [--json]
+      formula Explore: Filter, AddColumn(arr,"Nama",fmt), AddTextColumn("teks","Nama",fmt), SetSortColumns(...)
+
+  amirust export <RUN_ID> [--format html|html_bundle|csv|equity_csv|orders_csv|pdf|json] [--out <FILE|DIR>]
 
   amirust runs
   amirust show-run <ID>
@@ -429,7 +437,12 @@ fn cmd_backtest(store: &Store, args: &[String]) -> ab_data::DataResult<()> {
         .as_ref()
         .and_then(|b| store.load_series(b).ok())
         .map(|(_, s, _)| s);
-    let result = run_backtest(
+    let extras = if selection_needs_foreign(&strategy) {
+        store.load_all_series().unwrap_or_default()
+    } else {
+        Vec::new()
+    };
+    let result = run_backtest_with_series(
         &meta.instrument.symbol,
         &inst,
         &series.bars,
@@ -438,6 +451,7 @@ fn cmd_backtest(store: &Store, args: &[String]) -> ab_data::DataResult<()> {
         Some(meta.source.clone()),
         meta.adjusted,
         benchmark.as_ref(),
+        &extras,
     )
     .map_err(|e| parse_err(e.to_string()))?;
 
@@ -583,14 +597,23 @@ fn cmd_backtest_universe(store: &Store, args: &[String]) -> ab_data::DataResult<
         return Err(parse_err("kurang dari 2 simbol yang punya data pada periode ini"));
     }
     let instrument = first_inst.unwrap();
-    let candidates = generate_symbol_signals(&valid, &strategy, &series_list)
+    let mut run_state = RunState::default();
+    let mut all_series = series_list.clone();
+    if selection_needs_foreign(&strategy) {
+        for s in store.load_all_series().unwrap_or_default() {
+            if !all_series.iter().any(|x| x.symbol.eq_ignore_ascii_case(&s.symbol)) {
+                all_series.push(s);
+            }
+        }
+    }
+    let candidates = generate_symbol_signals_with_run(&valid, &strategy, &all_series, &mut run_state)
         .map_err(|e| parse_err(e.to_string()))?;
     let benchmark = cfg
         .benchmark
         .as_ref()
         .and_then(|b| store.load_series(b).ok())
         .map(|(_, s, _)| s);
-    let result = run_backtest_portfolio(
+    let mut result = run_backtest_portfolio(
         candidates,
         &series_list,
         &instrument,
@@ -601,6 +624,7 @@ fn cmd_backtest_universe(store: &Store, args: &[String]) -> ab_data::DataResult<
         benchmark.as_ref(),
     )
     .map_err(|e| parse_err(e.to_string()))?;
+    result.manifest.warnings = run_state.warnings.clone();
     if has_flag(args, "--save") {
         store.save_run(&result)?;
     }
@@ -646,7 +670,17 @@ fn cmd_optimize(store: &Store, args: &[String]) -> ab_data::DataResult<()> {
     let max_combinations = flag(args, "--max-combinations")
         .and_then(|s| s.parse::<usize>().ok())
         .unwrap_or(2000);
-    let res = grid_search(
+    let smart = has_flag(args, "--smart")
+        || flag(args, "--smart").map(|v| v == "true" || v == "1").unwrap_or(false);
+    let seed = flag(args, "--seed")
+        .and_then(|s| s.parse::<u64>().ok())
+        .unwrap_or(42);
+    let extras = if selection_needs_foreign(&input.strategy) {
+        store.load_all_series().unwrap_or_default()
+    } else {
+        Vec::new()
+    };
+    let res = ab_optimize::grid_search_opts_series(
         &input.meta.instrument.symbol,
         &input.inst,
         &input.series.bars,
@@ -659,9 +693,16 @@ fn cmd_optimize(store: &Store, args: &[String]) -> ab_data::DataResult<()> {
         objective,
         min_trades,
         max_combinations,
+        smart,
+        seed,
+        &extras,
     )
     .map_err(|e| parse_err(e.to_string()))?;
 
+    if let Some(path) = flag(args, "--out-csv") {
+        fs::write(&path, ab_optimize::grid_to_csv(&res))?;
+        println!("CSV optimasi tersimpan: {path} ({} baris)", res.cells.len());
+    }
     if has_flag(args, "--json") {
         println!("{}", serde_json::to_string_pretty(&res).unwrap_or_default());
         return Ok(());
@@ -744,19 +785,55 @@ fn cmd_walkforward(store: &Store, args: &[String]) -> ab_data::DataResult<()> {
         min_trades,
         max_combinations,
     };
-    let res = walk_forward(
-        &input.meta.instrument.symbol,
-        &input.inst,
-        &input.series.bars,
-        input.benchmark.as_ref(),
-        Some(input.meta.source.clone()),
-        input.meta.adjusted,
-        &input.strategy,
-        &input.cfg,
-        &ranges,
-        &wf,
-    )
-    .map_err(|e| parse_err(e.to_string()))?;
+    let res = if let Some(syms) = flag(args, "--symbols") {
+        let symbols: Vec<String> = syms
+            .split(',')
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty())
+            .collect();
+        let mut series = Vec::new();
+        let mut inst = input.inst.clone();
+        for sym in &symbols {
+            let (i, s, _meta) = store.load_series(sym)?;
+            inst = i;
+            series.push(s.filter_range(input.cfg.start, input.cfg.end));
+        }
+        let mut cfg = input.cfg.clone();
+        if cfg.portfolio.is_none() {
+            cfg.portfolio = Some(ab_core::PortfolioConfig {
+                max_open_positions: symbols.len().max(1),
+                ..Default::default()
+            });
+        }
+        ab_optimize::walk_forward_portfolio(
+            &symbols.join(","),
+            &symbols,
+            &series,
+            &inst,
+            input.benchmark.as_ref(),
+            Some(input.meta.source.clone()),
+            input.meta.adjusted,
+            &input.strategy,
+            &cfg,
+            &ranges,
+            &wf,
+        )
+        .map_err(|e| parse_err(e.to_string()))?
+    } else {
+        walk_forward(
+            &input.meta.instrument.symbol,
+            &input.inst,
+            &input.series.bars,
+            input.benchmark.as_ref(),
+            Some(input.meta.source.clone()),
+            input.meta.adjusted,
+            &input.strategy,
+            &input.cfg,
+            &ranges,
+            &wf,
+        )
+        .map_err(|e| parse_err(e.to_string()))?
+    };
 
     if has_flag(args, "--json") {
         println!("{}", serde_json::to_string_pretty(&res).unwrap_or_default());
@@ -816,6 +893,8 @@ fn cmd_montecarlo(store: &Store, args: &[String]) -> ab_data::DataResult<()> {
     let result = store.load_run(&id)?;
     let method = match flag(args, "--method").as_deref() {
         Some("trade_bootstrap") | Some("trade") => MonteCarloMethod::TradeBootstrap,
+        Some("position_size") => MonteCarloMethod::PositionSize,
+        Some("equity_changes") => MonteCarloMethod::EquityChanges,
         _ => MonteCarloMethod::DailyReturns,
     };
     let cfg = MonteCarloConfig {
@@ -823,6 +902,10 @@ fn cmd_montecarlo(store: &Store, args: &[String]) -> ab_data::DataResult<()> {
         seed: flag(args, "--seed").and_then(|s| s.parse().ok()).unwrap_or(42),
         method,
         horizon_days: flag(args, "--horizon").and_then(|s| s.parse().ok()),
+        pos_size_shares: flag(args, "--pos-shares").and_then(|s| s.parse().ok()),
+        pos_size_value: flag(args, "--pos-value").and_then(|s| s.parse().ok()),
+        pos_size_pct_equity: flag(args, "--pos-pct").and_then(|s| s.parse().ok()),
+        negative_drawdown: has_flag(args, "--negative-drawdown"),
     };
     let res = monte_carlo(&result, &cfg).map_err(|e| parse_err(e.to_string()))?;
     if has_flag(args, "--json") {
@@ -874,17 +957,150 @@ fn cmd_montecarlo(store: &Store, args: &[String]) -> ab_data::DataResult<()> {
     Ok(())
 }
 
+fn cmd_scan_explore(store: &Store, args: &[String], explore: bool) -> ab_data::DataResult<()> {
+    let symbols = parse_universe(args)?;
+    if symbols.is_empty() {
+        return Err(parse_err("scan/explore butuh --symbols A,B,C atau --universe file.csv"));
+    }
+    let strategy = parse_strategy(args)?;
+    let start = flag(args, "--start").and_then(|s| time::parse_date_ms(&s));
+    let end = flag(args, "--end").and_then(|s| time::parse_date_ms(&s));
+    let all_series = if selection_needs_foreign(&strategy) {
+        store.load_all_series().unwrap_or_default()
+    } else {
+        Vec::new()
+    };
+    let mut meta_series: std::collections::HashMap<String, BarSeries> = std::collections::HashMap::new();
+    for s in &all_series {
+        meta_series.insert(s.symbol.to_ascii_uppercase(), s.clone());
+    }
+    let mut rows = Vec::<serde_json::Value>::new();
+    let mut warnings: Vec<String> = Vec::new();
+    let mut sort_spec: Vec<(String, bool)> = Vec::new();
+    for sym in &symbols {
+        let Ok((_inst, series, _meta)) = store.load_series(sym) else { continue };
+        let filtered = series.filter_range(start, end);
+        if filtered.bars.is_empty() { continue; }
+        let mut fmap = meta_series.clone();
+        fmap.insert(sym.to_ascii_uppercase(), filtered.clone());
+        let mut run = RunState::default();
+        run.action = if explore { 4.0 } else { 3.0 };
+        let sig = generate_with_ctx(&strategy, sym, &filtered.bars, Some(&fmap), &mut run)
+            .map_err(|e| parse_err(e.to_string()))?;
+        for w in &run.warnings {
+            if !warnings.contains(w) { warnings.push(w.clone()); }
+        }
+        if sig.sort_columns.len() > 0 && sort_spec.is_empty() { sort_spec = sig.sort_columns.clone(); }
+        for i in 0..filtered.bars.len() {
+            let pass = if explore {
+                sig.filter.as_ref().map(|f| f.get(i).copied().unwrap_or(false)).unwrap_or(false)
+            } else if sig.filter.is_some() {
+                sig.filter.as_ref().map(|f| f.get(i).copied().unwrap_or(false)).unwrap_or(false)
+            } else {
+                sig.entry_long.get(i).copied().unwrap_or(false)
+                    || sig.exit_long.get(i).copied().unwrap_or(false)
+                    || sig.entry_short.get(i).copied().unwrap_or(false)
+                    || sig.exit_short.get(i).copied().unwrap_or(false)
+            };
+            if !pass { continue; }
+            let b = &filtered.bars[i];
+            if explore {
+                let mut cols = serde_json::Map::new();
+                for c in &sig.columns {
+                    cols.insert(c.name.clone(), json!(c.values.get(i).copied().unwrap_or(f64::NAN)));
+                }
+                let mut tcols = serde_json::Map::new();
+                for c in &sig.text_columns {
+                    tcols.insert(c.name.clone(), json!(c.values.get(i).cloned().unwrap_or_default()));
+                }
+                rows.push(json!({
+                    "symbol": sym, "ts": b.ts, "date": time::format_date(b.ts),
+                    "bar": i, "close": b.close, "columns": cols, "text_columns": tcols
+                }));
+            } else {
+                rows.push(json!({
+                    "symbol": sym, "ts": b.ts, "date": time::format_date(b.ts), "bar": i,
+                    "close": b.close,
+                    "buy": sig.entry_long.get(i).copied().unwrap_or(false),
+                    "sell": sig.exit_long.get(i).copied().unwrap_or(false),
+                    "short": sig.entry_short.get(i).copied().unwrap_or(false),
+                    "cover": sig.exit_short.get(i).copied().unwrap_or(false),
+                    "filter": sig.filter.as_ref().and_then(|f| f.get(i).copied()).unwrap_or(false),
+                }));
+            }
+        }
+    }
+    if explore && !sort_spec.is_empty() {
+        let key_of = |row: &serde_json::Value, name: &str| -> f64 {
+            if let Some(v) = row.get("columns").and_then(|c| c.get(name)).and_then(|v| v.as_f64()) { return v; }
+            if let Some(v) = row.get("text_columns").and_then(|c| c.get(name)).and_then(|v| v.as_str()) {
+                return v.parse::<f64>().unwrap_or(f64::NAN);
+            }
+            row.get(name).and_then(|v| v.as_f64()).unwrap_or(f64::NAN)
+        };
+        rows.sort_by(|a, b| {
+            for (name, asc) in &sort_spec {
+                let va = key_of(a, name);
+                let vb = key_of(b, name);
+                let ord = match (va.is_finite(), vb.is_finite()) {
+                    (true, true) => va.partial_cmp(&vb).unwrap_or(std::cmp::Ordering::Equal),
+                    (true, false) => std::cmp::Ordering::Less,
+                    (false, true) => std::cmp::Ordering::Greater,
+                    _ => std::cmp::Ordering::Equal,
+                };
+                let ord = if *asc { ord } else { ord.reverse() };
+                if ord != std::cmp::Ordering::Equal { return ord; }
+            }
+            std::cmp::Ordering::Equal
+        });
+    }
+    for w in &warnings {
+        eprintln!("peringatan: {w}");
+    }
+    if has_flag(args, "--json") {
+        println!("{}", serde_json::to_string_pretty(&json!({
+            "rows": rows, "warnings": warnings
+        })).unwrap_or_default());
+        return Ok(());
+    }
+    for row in &rows {
+        if explore {
+            let cols = row.get("columns").and_then(|c| c.as_object()).cloned().unwrap_or_default();
+            let extra = cols.iter().map(|(k, v)| format!("{k}={v}")).collect::<Vec<_>>().join(" ");
+            let tcols = row.get("text_columns").and_then(|c| c.as_object()).cloned().unwrap_or_default();
+            let text = tcols.iter().map(|(k, v)| format!("{k}={}", v.as_str().unwrap_or(""))).collect::<Vec<_>>().join(" ");
+            println!("{} {} {}", row["symbol"].as_str().unwrap_or(""), row["date"].as_str().unwrap_or(""), format!("{extra} {text}").trim());
+        } else {
+            println!("{} {} buy={} sell={} filter={}", row["symbol"].as_str().unwrap_or(""), row["date"].as_str().unwrap_or(""), row["buy"], row["sell"], row["filter"]);
+        }
+    }
+    println!("{} baris", rows.len());
+    Ok(())
+}
+
 fn cmd_export(store: &Store, args: &[String]) -> ab_data::DataResult<()> {
     let Some(id) = args.first().filter(|a| !a.starts_with("--")) else {
         return Err(parse_err("pemakaian: amirust export <RUN_ID> [--format html|csv|equity_csv|json] [--out <FILE>]"));
     };
     let result = store.load_run(id)?;
     let fmt = flag(args, "--format").unwrap_or_else(|| "html".into());
-    let (body, ext) = match fmt.to_ascii_lowercase().as_str() {
-        "html" | "htm" => (report_html(&result), "html"),
-        "csv" | "trades" | "trades_csv" => (trades_csv(&result), "csv"),
-        "equity_csv" | "equity" => (equity_csv(&result), "csv"),
-        "json" => (report_json(&result), "json"),
+    if fmt.eq_ignore_ascii_case("html_bundle") {
+        let dir = flag(args, "--out").unwrap_or_else(|| "amirust-bundle".into());
+        fs::create_dir_all(&dir)?;
+        let files = ab_report::report_html_bundle(&result);
+        for (name, body) in &files {
+            fs::write(std::path::Path::new(&dir).join(name), body)?;
+        }
+        println!("Tersimpan: {dir}/ ({} file, format html_bundle)", files.len());
+        return Ok(());
+    }
+    let (body, ext): (Vec<u8>, &str) = match fmt.to_ascii_lowercase().as_str() {
+        "html" | "htm" => (report_html(&result).into_bytes(), "html"),
+        "pdf" => (report_pdf(&result), "pdf"),
+        "csv" | "trades" | "trades_csv" => (trades_csv(&result).into_bytes(), "csv"),
+        "equity_csv" | "equity" => (equity_csv(&result).into_bytes(), "csv"),
+        "orders_csv" | "orders" => (orders_csv(&result).into_bytes(), "csv"),
+        "json" => (report_json(&result).into_bytes(), "json"),
         other => return Err(parse_err(format!("format ekspor tidak dikenal: {other}"))),
     };
     match flag(args, "--out") {
@@ -893,7 +1109,10 @@ fn cmd_export(store: &Store, args: &[String]) -> ab_data::DataResult<()> {
             fs::write(&path, body)?;
             println!("Tersimpan: {path} ({bytes} byte, format {ext})");
         }
-        None => print!("{body}"),
+        None => {
+            use std::io::Write;
+            let _ = std::io::stdout().write_all(&body);
+        }
     }
     Ok(())
 }

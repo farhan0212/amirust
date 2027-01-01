@@ -3,8 +3,8 @@
 //! Dipakai ulang oleh Fase 1 (portofolio multi-simbol) dan fase berikutnya.
 
 use ab_core::{
-    BacktestConfig, Bar, BarSeries, CommissionModel, Instrument, PortfolioConfig, SizingModel,
-    SlippageModel, StrategySelection, time,
+    BacktestConfig, Bar, BarSeries, CommissionModel, Instrument, OrderState, OrderType,
+    PortfolioConfig, SizingModel, SlippageModel, StrategySelection, time,
 };
 use ab_strategy::generate_symbol_signals;
 
@@ -677,4 +677,86 @@ fn portfolio_trailing_ratchet_when_distance_widens() {
     assert_eq!(res.trades[0].exit_reason, "trailing_stop");
     assert!((res.trades[0].exit_price - 105.0).abs() < 1e-9, "exit {}", res.trades[0].exit_price);
     assert_eq!(res.trades[0].exit_ts, ts(3));
+}
+
+#[test]
+fn portfolio_limit_order_skips_untouched_symbol_and_fills_touched() {
+    let symbols: Vec<String> = vec!["SYM_A".into(), "SYM_B".into()];
+    let series: Vec<BarSeries> = symbols.iter().map(|s| series(s)).collect();
+    let selection = StrategySelection::Formula {
+        code: "Buy = BarIndex() == 0; BuyOrderType = 1; BuyLimitPrice = Close * 1.01; Sell = BarIndex() == 3;".into(),
+        params: Default::default(),
+    };
+    let candidates = generate_symbol_signals(&symbols, &selection, &series).unwrap();
+    let mut cfg = BacktestConfig::default();
+    cfg.initial_cash = 1_000_000.0;
+    cfg.commission = CommissionModel::None;
+    cfg.slippage = SlippageModel::None;
+    cfg.sizing = SizingModel::FixedShares { shares: 10.0 };
+    cfg.close_at_end = false;
+    cfg.portfolio = Some(PortfolioConfig { max_open_positions: 2, ..Default::default() });
+    let instrument = Instrument {
+        symbol: "SYM".into(), name: None, exchange: "IDX".into(), currency: "IDR".into(),
+        tz: "Asia/Jakarta".into(), lot_size: 1, tick_size: 1.0, use_idx_tick_bands: false,
+    };
+    let res = ab_engine::portfolio::run_backtest_portfolio(
+        candidates, &series, &instrument, &selection, &cfg, None, false, None,
+    )
+    .unwrap();
+    // Hanya SYM_B yang limit-nya tersentuh (limit 202, bar1 low 185).
+    assert_eq!(res.trades.len(), 1, "trades={:?}", res.trades);
+    let tr = &res.trades[0];
+    assert_eq!(tr.symbol.as_deref(), Some("SYM_B"));
+    assert!((tr.entry_price - 190.0).abs() < 1e-9, "entry {}", tr.entry_price); // gap di bawah limit -> open
+    assert!((tr.exit_price - 220.0).abs() < 1e-9, "exit {}", tr.exit_price); // bar4 open
+    assert!((tr.pnl - 300.0).abs() < 1e-6, "pnl {}", tr.pnl);
+    let ob = res.orders.iter().find(|o| o.symbol.as_deref() == Some("SYM_B") && o.purpose == "entry").unwrap();
+    assert_eq!(ob.state, OrderState::Filled);
+    assert_eq!(ob.order_type, OrderType::Limit);
+    let oa = res.orders.iter().find(|o| o.symbol.as_deref() == Some("SYM_A") && o.purpose == "entry").unwrap();
+    assert_eq!(oa.state, OrderState::Expired);
+}
+
+#[test]
+fn portfolio_partial_fill_entry_gtc_fills_across_bars() {
+    let symbols: Vec<String> = vec!["SYM_A".into()];
+    let series: Vec<BarSeries> = symbols.iter().map(|s| series(s)).collect();
+    let selection = StrategySelection::Formula {
+        code: "SetOption(\"AllowPartialFills\", 1); SetOption(\"MaxVolumePercent\", 10); \
+               SetOption(\"TimeInForce\", 1); \
+               Buy = BarIndex() == 0; BuyOrderType = 1; BuyLimitPrice = Close * 1.05; \
+               Sell = BarIndex() == 3;".into(),
+        params: Default::default(),
+    };
+    let candidates = generate_symbol_signals(&symbols, &selection, &series).unwrap();
+    let mut cfg = BacktestConfig::default();
+    cfg.initial_cash = 1_000_000.0;
+    cfg.commission = CommissionModel::None;
+    cfg.slippage = SlippageModel::None;
+    cfg.sizing = SizingModel::FixedShares { shares: 150.0 };
+    cfg.close_at_end = false;
+    cfg.portfolio = Some(PortfolioConfig { max_open_positions: 1, ..Default::default() });
+    let instrument = Instrument {
+        symbol: "SYM".into(), name: None, exchange: "IDX".into(), currency: "IDR".into(),
+        tz: "Asia/Jakarta".into(), lot_size: 1, tick_size: 1.0, use_idx_tick_bands: false,
+    };
+    let res = ab_engine::portfolio::run_backtest_portfolio(
+        candidates, &series, &instrument, &selection, &cfg, None, false, None,
+    )
+    .unwrap();
+    // Tiap fill/leg dicatat sebagai trade portofolio (2 leg: 100 + 50).
+    assert_eq!(res.trades.len(), 2, "trades={:?}", res.trades);
+    let total_qty: f64 = res.trades.iter().map(|t| t.qty).sum();
+    let total_pnl: f64 = res.trades.iter().map(|t| t.pnl).sum();
+    assert!((total_qty - 150.0).abs() < 1e-9, "qty {total_qty}");
+    for tr in &res.trades {
+        assert!((tr.entry_price - 105.0).abs() < 1e-6, "entry {}", tr.entry_price);
+        assert!((tr.exit_price - 115.0).abs() < 1e-9, "exit {}", tr.exit_price);
+    }
+    assert!((total_pnl - 1500.0).abs() < 1e-6, "pnl {total_pnl}");
+    let oe = res.orders.iter().find(|o| o.purpose == "entry").unwrap();
+    assert_eq!(oe.state, OrderState::Filled);
+    assert_eq!(oe.fills.len(), 2);
+    assert_eq!(oe.fills[0].qty, 100.0);
+    assert_eq!(oe.fills[1].qty, 50.0);
 }

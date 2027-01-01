@@ -128,5 +128,5 @@ export const runMonteCarlo = (runId: string, payload: MonteCarloPayload) =>
     body: JSON.stringify(payload),
   });
 
-export const exportUrl = (runId: string, format: 'html' | 'csv' | 'equity_csv' | 'json') =>
+export const exportUrl = (runId: string, format: 'html' | 'pdf' | 'csv' | 'orders_csv' | 'equity_csv' | 'json') =>
   `/api/runs/${encodeURIComponent(runId)}/export?format=${format}`;

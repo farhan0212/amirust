@@ -1,6 +1,9 @@
 //! Ekspor laporan backtest mandiri: HTML (tanpa dependensi eksternal),
 //! CSV daftar trade, CSV kurva ekuitas, dan JSON lengkap.
 
+mod pdf;
+pub use pdf::report_pdf;
+
 use ab_core::time;
 use ab_engine::metrics::Metrics;
 use ab_engine::{BacktestResult, EquityPoint};
@@ -376,6 +379,42 @@ fn kpi_cards(m: &Metrics, result: &BacktestResult) -> String {
     out
 }
 
+fn orders_table(result: &BacktestResult) -> String {
+    if result.orders.is_empty() {
+        return String::new();
+    }
+    let has_symbol = result.orders.iter().any(|o| o.symbol.is_some());
+    let mut html = String::from("<h2>Order &amp; Fill</h2><div class=\"table-wrap\"><table class=\"trades\"><thead><tr><th>#</th>");
+    if has_symbol {
+        html.push_str("<th>Simbol</th>");
+    }
+    html.push_str(
+        "<th>Sisi</th><th>Tujuan</th><th>Tipe</th><th>Status</th><th class=\"num\">Qty</th><th class=\"num\">Terisi</th><th class=\"num\">Harga Limit</th><th class=\"num\">Harga Stop</th><th class=\"num\">Avg Fill</th><th>Alasan</th></tr></thead><tbody>",
+    );
+    for o in &result.orders {
+        let opt_num = |v: Option<f64>| v.map(|x| fmt_num(x, 2)).unwrap_or_else(|| "—".into());
+        html.push_str(&format!("<tr><td>{}</td>", o.id));
+        if has_symbol {
+            html.push_str(&format!("<td>{}</td>", esc(o.symbol.as_deref().unwrap_or("—"))));
+        }
+        html.push_str(&format!(
+            "<td>{}</td><td>{}</td><td>{}</td><td>{}</td><td class=\"num\">{}</td><td class=\"num\">{}</td><td class=\"num\">{}</td><td class=\"num\">{}</td><td class=\"num\">{}</td><td>{}</td></tr>",
+            esc(&o.side),
+            esc(&o.purpose),
+            esc(o.order_type.as_str()),
+            esc(o.state.as_str()),
+            esc(&fmt_num(o.qty, 0)),
+            esc(&fmt_num(o.filled_qty, 0)),
+            esc(&opt_num(o.limit_price)),
+            esc(&opt_num(o.stop_price)),
+            esc(&fmt_num(o.avg_fill_price, 2)),
+            esc(&o.reason),
+        ));
+    }
+    html.push_str("</tbody></table></div>");
+    html
+}
+
 fn trades_table(result: &BacktestResult) -> String {
     if result.trades.is_empty() {
         return "<p class=\"muted-note\">Tidak ada trade pada periode ini.</p>".into();
@@ -477,6 +516,22 @@ pub fn report_html(result: &BacktestResult) -> String {
     let dd_svg = svg_drawdown(&result.equity_curve, 1000.0, 110.0);
     let monthly = monthly_table(result);
     let trades = trades_table(result);
+    let orders = orders_table(result);
+    let custom_section = if result.custom_metrics.is_empty() {
+        String::new()
+    } else {
+        let mut rows = String::new();
+        for (k, v) in &result.custom_metrics {
+            rows.push_str(&format!(
+                "<tr><td>{}</td><td class=\"num\">{}</td></tr>",
+                esc(k),
+                esc(&format!("{v:.6}"))
+            ));
+        }
+        format!(
+            "<h2>Metrik Kustom</h2>\n<section class=\"card\"><table><thead><tr><th>Nama</th><th class=\"num\">Nilai</th></tr></thead><tbody>{rows}</tbody></table></section>\n\n"
+        )
+    };
     let symbol_section = if result.symbol_stats.is_empty() {
         String::new()
     } else {
@@ -569,7 +624,7 @@ footer {{ margin-top: 28px; font-size: 11px; color: #64748b; text-align: center;
   <div class="kpi-grid">{kpis}</div>
 </section>
 
-{symbol_section}
+{symbol_section}{custom_section}
 <h2>Kurva Ekuitas &amp; Drawdown</h2>
 <section class="card">
   <div class="chart">{equity_svg}</div>
@@ -598,6 +653,7 @@ footer {{ margin-top: 28px; font-size: 11px; color: #64748b; text-align: center;
 <h2>Daftar Trade ({trade_count})</h2>
 <section class="card">
   <div class="table-wrap">{trades}</div>
+{orders}
 </section>
 
 <h2>Manifest &amp; Reproduksibilitas</h2>
@@ -635,6 +691,7 @@ footer {{ margin-top: 28px; font-size: 11px; color: #64748b; text-align: center;
         adjusted = if man.adjusted { "Adjusted" } else { "Raw" },
         kpis = kpi_cards(m, result),
         symbol_section = symbol_section,
+        custom_section = custom_section,
         equity_svg = equity_svg,
         dd_svg = dd_svg,
         benchmark = esc(man.benchmark_symbol.as_deref().unwrap_or("—")),
@@ -693,6 +750,40 @@ pub fn trades_csv(result: &BacktestResult) -> String {
     out
 }
 
+/// CSV jejak order & fill (satu baris per order, fill dirangkum).
+pub fn orders_csv(result: &BacktestResult) -> String {
+    let mut out = String::from(
+        "id,symbol,side,purpose,order_type,state,qty,filled_qty,limit_price,stop_price,created_date,last_fill_date,avg_fill_price,fills,reason\n",
+    );
+    for o in &result.orders {
+        let fills = o
+            .fills
+            .iter()
+            .map(|f| format!("{}@{}", f.qty, f.price))
+            .collect::<Vec<_>>()
+            .join(";");
+        out.push_str(&format!(
+            "{},{},{},{},{},{},{:.4},{:.4},{},{},{},{},{:.6},{},{}\n",
+            o.id,
+            csv_escape(o.symbol.as_deref().unwrap_or("")),
+            o.side,
+            o.purpose,
+            o.order_type.as_str(),
+            o.state.as_str(),
+            o.qty,
+            o.filled_qty,
+            o.limit_price.map(|x| format!("{x:.4}")).unwrap_or_default(),
+            o.stop_price.map(|x| format!("{x:.4}")).unwrap_or_default(),
+            time::format_date(o.created_ts),
+            o.last_fill_ts.map(time::format_date).unwrap_or_default(),
+            o.avg_fill_price,
+            csv_escape(&fills),
+            csv_escape(&o.reason),
+        ));
+    }
+    out
+}
+
 /// CSV kurva ekuitas & benchmark.
 pub fn equity_csv(result: &BacktestResult) -> String {
     let mut out = String::from("date,ts,equity,drawdown,cash,position,close,benchmark\n");
@@ -721,10 +812,124 @@ pub fn report_json(result: &BacktestResult) -> String {
     serde_json::to_string_pretty(result).unwrap_or_else(|_| "{}".into())
 }
 
+fn bundle_page(title: &str, body: &str) -> String {
+    format!(
+        r#"<!DOCTYPE html><html lang="id"><head><meta charset="utf-8"><title>{}</title>
+<style>body{{font-family:system-ui,sans-serif;margin:24px;background:#f8fafc;color:#0f172a}}table{{border-collapse:collapse;width:100%;background:#fff}}th,td{{border:1px solid #e2e8f0;padding:6px 8px;text-align:left;font-size:12px}}th{{background:#f1f5f9}}pre{{background:#0f172a;color:#e2e8f0;padding:12px;border-radius:8px;overflow:auto}}a{{color:#0369a1}}</style>
+</head><body>{}</body></html>"#,
+        esc(title),
+        body
+    )
+}
+
+fn bundle_stats_table(result: &BacktestResult) -> String {
+    let split = result.split_metrics.clone().unwrap_or_else(|| ab_engine::metrics::SplitMetrics {
+        all: result.metrics.clone(),
+        long: Metrics::default(),
+        short: Metrics::default(),
+    });
+    let rows: Vec<(&str, String, String, String)> = vec![
+        ("Total Return", fmt_pct(split.all.total_return, 2), fmt_pct(split.long.total_return, 2), fmt_pct(split.short.total_return, 2)),
+        ("CAGR", fmt_pct(split.all.cagr, 2), fmt_pct(split.long.cagr, 2), fmt_pct(split.short.cagr, 2)),
+        ("Max Drawdown", fmt_pct_plain(split.all.max_drawdown, 2), fmt_pct_plain(split.long.max_drawdown, 2), fmt_pct_plain(split.short.max_drawdown, 2)),
+        ("Sharpe", fmt_opt_num(split.all.sharpe, 2), fmt_opt_num(split.long.sharpe, 2), fmt_opt_num(split.short.sharpe, 2)),
+        ("K-Ratio", fmt_opt_num(split.all.k_ratio, 3), fmt_opt_num(split.long.k_ratio, 3), fmt_opt_num(split.short.k_ratio, 3)),
+        ("Ulcer Index", fmt_opt_num(split.all.ulcer_index, 3), fmt_opt_num(split.long.ulcer_index, 3), fmt_opt_num(split.short.ulcer_index, 3)),
+        ("UPI", fmt_opt_num(split.all.ulcer_performance_index, 3), fmt_opt_num(split.long.ulcer_performance_index, 3), fmt_opt_num(split.short.ulcer_performance_index, 3)),
+        ("Standard Error", fmt_opt_num(split.all.standard_error, 3), fmt_opt_num(split.long.standard_error, 3), fmt_opt_num(split.short.standard_error, 3)),
+        ("Risk/Reward", fmt_opt_num(split.all.risk_reward_ratio, 3), fmt_opt_num(split.long.risk_reward_ratio, 3), fmt_opt_num(split.short.risk_reward_ratio, 3)),
+        ("Risk Adjusted Return", fmt_opt_num(split.all.risk_adjusted_return, 3), fmt_opt_num(split.long.risk_adjusted_return, 3), fmt_opt_num(split.short.risk_adjusted_return, 3)),
+        ("Net Risk Adjusted Return", fmt_opt_num(split.all.net_risk_adjusted_return, 3), fmt_opt_num(split.long.net_risk_adjusted_return, 3), fmt_opt_num(split.short.net_risk_adjusted_return, 3)),
+        ("Recovery Factor", fmt_opt_num(split.all.recovery_factor, 3), fmt_opt_num(split.long.recovery_factor, 3), fmt_opt_num(split.short.recovery_factor, 3)),
+        ("Payoff Ratio", fmt_opt_num(split.all.payoff_ratio, 3), fmt_opt_num(split.long.payoff_ratio, 3), fmt_opt_num(split.short.payoff_ratio, 3)),
+        ("Expectancy %", fmt_opt_pct(split.all.expectancy_pct, 3), fmt_opt_pct(split.long.expectancy_pct, 3), fmt_opt_pct(split.short.expectancy_pct, 3)),
+        ("Sharpe of Trades", fmt_opt_num(split.all.sharpe_of_trades, 3), fmt_opt_num(split.long.sharpe_of_trades, 3), fmt_opt_num(split.short.sharpe_of_trades, 3)),
+        ("Max Trade Drawdown", fmt_opt_num(split.all.max_trade_drawdown, 2), fmt_opt_num(split.long.max_trade_drawdown, 2), fmt_opt_num(split.short.max_trade_drawdown, 2)),
+        ("Max Consecutive Wins", split.all.max_consecutive_wins.to_string(), split.long.max_consecutive_wins.to_string(), split.short.max_consecutive_wins.to_string()),
+        ("Max Consecutive Losses", split.all.max_consecutive_losses.to_string(), split.long.max_consecutive_losses.to_string(), split.short.max_consecutive_losses.to_string()),
+        ("Trades", split.all.trades.to_string(), split.long.trades.to_string(), split.short.trades.to_string()),
+    ];
+    let mut html = String::from("<table><thead><tr><th>Metrik</th><th>All</th><th>Long</th><th>Short</th></tr></thead><tbody>");
+    for (name, a, l, s) in rows {
+        html.push_str(&format!(
+            "<tr><td>{}</td><td class=\"num\">{}</td><td class=\"num\">{}</td><td class=\"num\">{}</td></tr>",
+            esc(name), esc(&a), esc(&l), esc(&s)
+        ));
+    }
+    html.push_str("</tbody></table>");
+    html
+}
+
+/// Laporan multi-halaman: daftar (nama_file, isi) untuk ditulis ke direktori.
+pub fn report_html_bundle(result: &BacktestResult) -> Vec<(String, String)> {
+    let man = &result.manifest;
+    let strategy_json = serde_json::to_string_pretty(&man.strategy).unwrap_or_default();
+    let config_json = serde_json::to_string_pretty(&man.config).unwrap_or_default();
+    let manifest_json = serde_json::to_string_pretty(man).unwrap_or_default();
+    let nav = "<nav><a href=\"index.html\">Ringkasan</a> · <a href=\"stats.html\">Statistik</a> · <a href=\"trades.html\">Trade</a> · <a href=\"formula.html\">Formula</a> · <a href=\"settings.html\">Setelan</a> · <a href=\"symbols.html\">Simbol</a> · <a href=\"montecarlo.html\">Monte Carlo</a></nav>";
+
+    let index_body = format!(
+        "<h1>AmiRust — Laporan Backtest {}</h1>{}<section>{}</section><p>Run <code>{}</code></p>",
+        esc(&man.symbol),
+        nav,
+        kpi_cards(&result.metrics, result),
+        esc(&man.id)
+    );
+    let stats_body = format!(
+        "<h1>Statistik All / Long / Short</h1>{}<p>Periode {} s.d. {}</p>{}",
+        nav,
+        esc(&time::format_date(man.start_ts)),
+        esc(&time::format_date(man.end_ts)),
+        bundle_stats_table(result)
+    );
+    let trades_body = format!(
+        "<h1>Daftar Trade ({})</h1>{}<div class=\"table-wrap\">{}</div>{}",
+        result.trades.len(),
+        nav,
+        trades_table(result),
+        orders_table(result)
+    );
+    let formula_body = format!(
+        "<h1>Formula &amp; Strategi</h1>{}<pre>{}</pre>",
+        nav,
+        esc(&strategy_json)
+    );
+    let settings_body = format!(
+        "<h1>Setelan Efektif</h1>{}<h2>Config</h2><pre>{}</pre><h2>Manifest</h2><pre>{}</pre>",
+        nav,
+        esc(&config_json),
+        esc(&manifest_json)
+    );
+    let symbols_body = if result.symbol_stats.is_empty() {
+        format!("<h1>Simbol</h1>{}<p class=\"muted-note\">Bukan run portofolio (tidak ada statistik per simbol).</p>", nav)
+    } else {
+        format!("<h1>Statistik per Simbol</h1>{}<div class=\"table-wrap\">{}</div>", nav, symbol_stats_table(result))
+    };
+    let mc_body = format!(
+        "<h1>Monte Carlo</h1>{}<p class=\"muted-note\">Tidak ada data Monte Carlo pada run ini.</p>",
+        nav
+    );
+
+    vec![
+        ("index.html".into(), bundle_page("AmiRust Report — Ringkasan", &index_body)),
+        ("stats.html".into(), bundle_page("AmiRust Report — Statistik", &stats_body)),
+        ("trades.html".into(), bundle_page("AmiRust Report — Trade", &trades_body)),
+        ("formula.html".into(), bundle_page("AmiRust Report — Formula", &formula_body)),
+        ("settings.html".into(), bundle_page("AmiRust Report — Setelan", &settings_body)),
+        ("symbols.html".into(), bundle_page("AmiRust Report — Simbol", &symbols_body)),
+        ("montecarlo.html".into(), bundle_page("AmiRust Report — Monte Carlo", &mc_body)),
+        ("manifest.json".into(), manifest_json),
+    ]
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
     use ab_core::{BacktestConfig, Bar, Instrument, StrategySelection};
+
+    pub(crate) fn sample_result_for_pdf() -> BacktestResult {
+        sample_result()
+    }
 
     fn sample_result() -> BacktestResult {
         let start = time::parse_date_ms("2020-01-01").unwrap();
@@ -853,4 +1058,61 @@ mod tests {
         let v: serde_json::Value = serde_json::from_str(&js).unwrap();
         assert_eq!(v["manifest"]["symbol"], "TEST");
     }
+
+    #[test]
+    fn html_bundle_contains_all_files() {
+        let res = sample_result();
+        let files = report_html_bundle(&res);
+        let names: Vec<&str> = files.iter().map(|(n, _)| n.as_str()).collect();
+        for expected in [
+            "index.html", "stats.html", "trades.html", "formula.html",
+            "settings.html", "symbols.html", "montecarlo.html", "manifest.json",
+        ] {
+            assert!(names.contains(&expected), "missing {expected}");
+        }
+    }
+
+    #[test]
+    fn html_bundle_stats_contains_all_long_short() {
+        let res = sample_result();
+        let files = report_html_bundle(&res);
+        let stats = files.iter().find(|(n, _)| n == "stats.html").unwrap().1.clone();
+        assert!(stats.contains("All"));
+        assert!(stats.contains("Long"));
+        assert!(stats.contains("Short"));
+        assert!(stats.contains("K-Ratio"));
+        assert!(stats.contains("Ulcer Index"));
+    }
+
+    #[test]
+    fn html_bundle_escapes_script() {
+        let mut res = sample_result();
+        res.manifest.strategy = StrategySelection::Formula {
+            code: "Buy = 1; // <script>alert(1)</script>".into(),
+            params: Default::default(),
+        };
+        let files = report_html_bundle(&res);
+        let formula = files.iter().find(|(n, _)| n == "formula.html").unwrap().1.clone();
+        assert!(!formula.contains("<script>alert(1)</script>"));
+        assert!(formula.contains("&lt;script&gt;"));
+    }
+
+    #[test]
+    fn html_bundle_manifest_is_valid_json() {
+        let res = sample_result();
+        let files = report_html_bundle(&res);
+        let manifest = files.iter().find(|(n, _)| n == "manifest.json").unwrap().1.clone();
+        let v: serde_json::Value = serde_json::from_str(&manifest).unwrap();
+        assert_eq!(v["symbol"], "TEST");
+    }
+
+    #[test]
+    fn html_report_includes_custom_metrics() {
+        let mut r = sample_result();
+        r.custom_metrics.insert("myscore".into(), 12.5);
+        let html = report_html(&r);
+        assert!(html.contains("Metrik Kustom"), "section hilang");
+        assert!(html.contains("myscore") && html.contains("12.500000"), "nilai metric hilang");
+    }
+
 }

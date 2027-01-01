@@ -25,6 +25,7 @@
     | 'summary'
     | 'symbols'
     | 'trades'
+    | 'orders'
     | 'monthly'
     | 'manifest'
     | 'optimize'
@@ -111,6 +112,10 @@
       { label: 'Avg Win', value: fmtCompactIdr(m.avg_win ?? 0), tone: 'pos' },
       { label: 'Avg Loss', value: fmtCompactIdr(m.avg_loss ?? 0), tone: 'neg' },
       { label: 'Holding Rata-rata', value: `${fmtNum(m.avg_holding_bars, 0)} bar`, tone: '' },
+      { label: 'K-Ratio', value: fmtNum(m.k_ratio, 3), tone: (m.k_ratio ?? 0) > 0 ? 'pos' : '' },
+      { label: 'Ulcer', value: fmtNum(m.ulcer_index, 3), tone: '' },
+      { label: 'Recovery Factor', value: fmtNum(m.recovery_factor, 3), tone: (m.recovery_factor ?? 0) > 0 ? 'pos' : '' },
+      { label: 'Sharpe of Trades', value: fmtNum(m.sharpe_of_trades, 3), tone: (m.sharpe_of_trades ?? 0) > 0 ? 'pos' : '' },
     ];
   }
 
@@ -167,6 +172,9 @@
     <button class="tab" class:active={activeTab === 'trades'} on:click={() => (activeTab = 'trades')}>
       Trade <span class="count">{result?.trades.length ?? 0}</span>
     </button>
+    <button class="tab" class:active={activeTab === 'orders'} on:click={() => (activeTab = 'orders')}>
+      Order <span class="count">{result?.orders?.length ?? 0}</span>
+    </button>
     <button class="tab" class:active={activeTab === 'monthly'} on:click={() => (activeTab = 'monthly')}>Bulanan</button>
     <button class="tab" class:active={activeTab === 'manifest'} on:click={() => (activeTab = 'manifest')}>Manifest</button>
     <button class="tab" class:active={activeTab === 'optimize'} on:click={() => (activeTab = 'optimize')}>Optimasi</button>
@@ -178,7 +186,9 @@
       </span>
       <span class="export-links">
         <a class="export-link" href={`/api/runs/${result.manifest.id}/export?format=html`} title="Unduh laporan HTML mandiri">HTML</a>
+        <a class="export-link" href={`/api/runs/${result.manifest.id}/export?format=pdf`} title="Unduh laporan PDF native">PDF</a>
         <a class="export-link" href={`/api/runs/${result.manifest.id}/export?format=csv`} title="CSV daftar trade">CSV Trade</a>
+        <a class="export-link" href={`/api/runs/${result.manifest.id}/export?format=orders_csv`} title="CSV jejak order">CSV Order</a>
         <a class="export-link" href={`/api/runs/${result.manifest.id}/export?format=equity_csv`} title="CSV kurva ekuitas">CSV Equity</a>
         <a class="export-link" href={`/api/runs/${result.manifest.id}/export?format=json`} title="JSON lengkap">JSON</a>
       </span>
@@ -345,6 +355,53 @@
                   <td class="muted">{fmtIdr(tr.commission)}</td>
                   <td>{tr.bars_held}</td>
                   <td class="left muted">{tr.exit_reason}</td>
+                </tr>
+              {/each}
+            </tbody>
+          </table>
+        </div>
+      {/if}
+    {:else if activeTab === 'orders'}
+      {#if !result?.orders || result.orders.length === 0}
+        <p class="muted-note">Belum ada order pada run ini (run lama tidak menyimpan jejak order).</p>
+      {:else}
+        <div class="table-wrap">
+          <table class="trades">
+            <thead>
+              <tr>
+                <th>#</th>
+                <th class="left">Simbol</th>
+                <th class="left">Sisi</th>
+                <th class="left">Tujuan</th>
+                <th class="left">Tipe</th>
+                <th class="left">Status</th>
+                <th>Qty</th>
+                <th>Terisi</th>
+                <th>Limit</th>
+                <th>Stop</th>
+                <th>Avg Fill</th>
+                <th>Fill</th>
+                <th class="left">Alasan</th>
+              </tr>
+            </thead>
+            <tbody>
+              {#each result.orders as o (o.id)}
+                <tr>
+                  <td>{o.id}</td>
+                  <td class="left">{o.symbol ?? '—'}</td>
+                  <td class="left">{o.side}</td>
+                  <td class="left">{o.purpose}</td>
+                  <td class="left">{o.order_type}</td>
+                  <td class="left">
+                    <span class="badge" class:green={o.state === 'filled'} class:amber={o.state === 'partially_filled' || o.state === 'pending'} class:red={o.state === 'expired' || o.state === 'rejected' || o.state === 'cancelled'}>{o.state}</span>
+                  </td>
+                  <td>{fmtNum(o.qty, 0)}</td>
+                  <td>{fmtNum(o.filled_qty, 0)}</td>
+                  <td>{o.limit_price != null ? fmtNum(o.limit_price, 0) : '—'}</td>
+                  <td>{o.stop_price != null ? fmtNum(o.stop_price, 0) : '—'}</td>
+                  <td>{fmtNum(o.avg_fill_price, 2)}</td>
+                  <td>{o.fills.length}</td>
+                  <td class="left muted">{o.reason || '—'}</td>
                 </tr>
               {/each}
             </tbody>

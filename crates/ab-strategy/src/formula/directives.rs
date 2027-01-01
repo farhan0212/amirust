@@ -115,6 +115,120 @@ pub fn handle_directive(
                     }
                     vm.directives.options.insert(key, OptionValue::Num(r));
                 }
+                "FUTURESMODE" => {
+                    vm.directives
+                        .options
+                        .insert(key, OptionValue::Num(if x != 0.0 { 1.0 } else { 0.0 }));
+                }
+                "ACCOUNTMARGIN" => {
+                    if !x.is_finite() || !(0.0..=100.0).contains(&x) {
+                        return Err(err(
+                            args[1].line,
+                            args[1].col,
+                            "SetOption(\"AccountMargin\"): nilai harus 0..100",
+                        ));
+                    }
+                    vm.directives.options.insert(key, OptionValue::Num(x));
+                }
+                "MARGINDEPOSIT" | "MINSHARES" | "MINPOSVALUE" | "INTERESTRATE" => {
+                    if !x.is_finite() || x < 0.0 {
+                        return Err(err(
+                            args[1].line,
+                            args[1].col,
+                            format!("SetOption(\"{name}\"): nilai harus >= 0"),
+                        ));
+                    }
+                    vm.directives.options.insert(key, OptionValue::Num(x));
+                }
+                "POINTVALUE" => {
+                    if !x.is_finite() || x <= 0.0 {
+                        return Err(err(
+                            args[1].line,
+                            args[1].col,
+                            "SetOption(\"PointValue\"): nilai harus > 0",
+                        ));
+                    }
+                    vm.directives.options.insert(key, OptionValue::Num(x));
+                }
+                "TICKSIZE" => {
+                    if !x.is_finite() || x < 0.0 {
+                        return Err(err(
+                            args[1].line,
+                            args[1].col,
+                            "SetOption(\"TickSize\"): nilai harus >= 0",
+                        ));
+                    }
+                    vm.directives.options.insert(key, OptionValue::Num(x));
+                }
+                "COMMISSIONMODE" => {
+                    let r = x.round();
+                    if !x.is_finite() || (r - x).abs() > 1e-9 || !(0.0..=3.0).contains(&r) {
+                        return Err(err(
+                            args[1].line,
+                            args[1].col,
+                            "SetOption(\"CommissionMode\"): nilai harus bilangan bulat 0..3",
+                        ));
+                    }
+                    vm.directives.options.insert(key, OptionValue::Num(r));
+                }
+                "ORDERTYPE" => {
+                    let r = x.round();
+                    if !x.is_finite() || (r - x).abs() > 1e-9 || !(0.0..=3.0).contains(&r) {
+                        return Err(err(
+                            args[1].line,
+                            args[1].col,
+                            "SetOption(\"OrderType\"): nilai harus bilangan bulat 0..3 (0=Market,1=Limit,2=Stop,3=StopLimit)",
+                        ));
+                    }
+                    vm.directives.options.insert(key, OptionValue::Num(r));
+                }
+                "TIMEINFORCE" => {
+                    let r = x.round();
+                    if !x.is_finite() || (r - x).abs() > 1e-9 || !(0.0..=1.0).contains(&r) {
+                        return Err(err(
+                            args[1].line,
+                            args[1].col,
+                            "SetOption(\"TimeInForce\"): nilai harus 0 (Day) atau 1 (GTC)",
+                        ));
+                    }
+                    vm.directives.options.insert(key, OptionValue::Num(r));
+                }
+                "MAXVOLUMEPERCENT" => {
+                    if !x.is_finite() || !(0.0..=100.0).contains(&x) {
+                        return Err(err(
+                            args[1].line,
+                            args[1].col,
+                            "SetOption(\"MaxVolumePercent\"): nilai harus 0..100",
+                        ));
+                    }
+                    vm.directives.options.insert(key, OptionValue::Num(x));
+                }
+                "MINFILLQTY" => {
+                    if !x.is_finite() || x < 0.0 {
+                        return Err(err(
+                            args[1].line,
+                            args[1].col,
+                            "SetOption(\"MinFillQty\"): nilai harus >= 0",
+                        ));
+                    }
+                    vm.directives.options.insert(key, OptionValue::Num(x));
+                }
+                "ALLOWPARTIALFILLS" => {
+                    vm.directives
+                        .options
+                        .insert(key, OptionValue::Num(if x != 0.0 { 1.0 } else { 0.0 }));
+                }
+                "MAXPENDINGBARS" => {
+                    let r = x.round();
+                    if !x.is_finite() || (r - x).abs() > 1e-9 || r < 0.0 || r > 1_000_000.0 {
+                        return Err(err(
+                            args[1].line,
+                            args[1].col,
+                            "SetOption(\"MaxPendingBars\"): nilai harus bilangan bulat 0..1000000",
+                        ));
+                    }
+                    vm.directives.options.insert(key, OptionValue::Num(r));
+                }
                 "MAXTRADED" => {
                     if !x.is_finite() || x < 0.0 || x > 100.0 {
                         return Err(err(
@@ -140,7 +254,7 @@ pub fn handle_directive(
                         args[0].line,
                         args[0].col,
                         format!(
-                            "SetOption tidak didukung: \"{other}\". Opsi yang didukung: InitialEquity, RoundLotSize, MaxOpenPositions, AllowPositionShrinking, ActivateStopsImmediately, PriceBoundChecking, AllowSameBarExit, ReverseSignalForcesExit, HoldMinBars, HoldMinDays, MaxTraded, SettlementDelay, EarlyExitBars, EarlyExitDays, EarlyExitFee, DisableRuinStop"
+                            "SetOption tidak didukung: \"{other}\". Opsi yang didukung: InitialEquity, RoundLotSize, MaxOpenPositions, AllowPositionShrinking, ActivateStopsImmediately, PriceBoundChecking, AllowSameBarExit, ReverseSignalForcesExit, HoldMinBars, HoldMinDays, MaxTraded, SettlementDelay, EarlyExitBars, EarlyExitDays, EarlyExitFee, DisableRuinStop, FuturesMode, AccountMargin, MarginDeposit, PointValue, TickSize, MinShares, MinPosValue, InterestRate, CommissionMode, OrderType, TimeInForce, MaxVolumePercent, MinFillQty, AllowPartialFills, MaxPendingBars"
                         ),
                     ));
                 }
@@ -206,7 +320,7 @@ pub fn handle_directive(
                     _ => None,
                 }
             };
-            for (i, a) in args.iter().enumerate() {
+            for a in args.iter() {
                 let x = scalar_arg(vm, a, "precedence", "SetStopPrecedence")?;
                 let code = parse_one(x).ok_or_else(|| {
                     err(a.line, a.col, "SetStopPrecedence: nilai harus kode stop 0..4 atau kode alasan 2..6")
@@ -234,6 +348,51 @@ pub fn handle_directive(
                 }
             }
             vm.directives.stop_precedence = out;
+            Ok(Some(Value::Scalar(1.0)))
+        }
+        "OPTIMIZERSETENGINE" => {
+            if args.len() != 1 {
+                return Err(err(
+                    line,
+                    col,
+                    format!("OptimizerSetEngine butuh 1 argumen string, diberikan {}", args.len()),
+                ));
+            }
+            let name = literal_str(&args[0], "nama engine", "OptimizerSetEngine")?;
+            let name = name.trim().to_string();
+            if name.is_empty() {
+                return Err(err(args[0].line, args[0].col, "OptimizerSetEngine: nama engine tidak boleh kosong"));
+            }
+            vm.directives.optimizer_engine = Some(name);
+            Ok(Some(Value::Scalar(1.0)))
+        }
+        "OPTIMIZERSETOPTION" => {
+            if args.len() != 2 {
+                return Err(err(
+                    line,
+                    col,
+                    format!("OptimizerSetOption butuh 2 argumen: (nama, nilai), diberikan {}", args.len()),
+                ));
+            }
+            let name = literal_str(&args[0], "nama opsi", "OptimizerSetOption")?;
+            let key = name.trim().to_string();
+            if key.is_empty() {
+                return Err(err(args[0].line, args[0].col, "OptimizerSetOption: nama opsi tidak boleh kosong"));
+            }
+            match &args[1].kind {
+                ExprKind::Str(s) => {
+                    vm.directives.optimizer_option_strings.insert(key.clone(), s.clone());
+                    vm.directives.optimizer_options.remove(&key);
+                }
+                _ => {
+                    let x = scalar_arg(vm, &args[1], "nilai opsi", "OptimizerSetOption")?;
+                    if !x.is_finite() {
+                        return Err(err(args[1].line, args[1].col, "OptimizerSetOption: nilai harus hingga"));
+                    }
+                    vm.directives.optimizer_options.insert(key.clone(), x);
+                    vm.directives.optimizer_option_strings.remove(&key);
+                }
+            }
             Ok(Some(Value::Scalar(1.0)))
         }
         "APPLYSTOP" => {

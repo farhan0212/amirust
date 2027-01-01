@@ -20,12 +20,15 @@ mod builtins;
 mod directives;
 mod eval;
 mod lexer;
+mod multi;
 mod parser;
 
 use crate::{SignalSet, StrategyError};
 use ab_core::Bar;
 use ast::{Expr, ExprKind, Program};
 use eval::Flow;
+use ab_core::BarSeries;
+pub use eval::{Composite, ObjectKind, ObjectVal, RunState, StaticVarValue, Value};
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, HashMap};
 
@@ -114,6 +117,19 @@ fn eval_formula_impl(
     bars: &[Bar],
     params: &BTreeMap<String, f64>,
 ) -> Result<SignalSet, StrategyError> {
+    let mut run = RunState::default();
+    eval_formula_ctx(code, "", bars, params, &HashMap::new(), &mut run)
+}
+
+/// Evaluasi formula dengan konteks multi-simbol dan state per-run (StaticVar/ATC).
+pub fn eval_formula_ctx(
+    code: &str,
+    base_symbol: &str,
+    bars: &[Bar],
+    params: &BTreeMap<String, f64>,
+    foreign: &HashMap<String, BarSeries>,
+    run: &mut RunState,
+) -> Result<SignalSet, StrategyError> {
     let prog = parse_statements(code)?;
     let declared = parser::collect_params(&prog)?;
     for (k, v) in params {
@@ -136,19 +152,46 @@ fn eval_formula_impl(
     for f in &prog.functions {
         functions.insert(f.name.to_ascii_uppercase(), f.clone());
     }
-    let mut vm = eval::Vm::new(bars, params, functions);
-    for s in &prog.stmts {
-        match vm.exec_stmt(s)? {
-            Flow::Normal => {}
-            Flow::Return(_) => {
-                return Err(err(0, 0, "return hanya boleh dipakai di dalam function"))
-            }
-            Flow::Break => return Err(err(0, 0, "break di luar loop")),
-            Flow::Continue => return Err(err(0, 0, "continue di luar loop")),
-        }
+    let mut fmap = HashMap::new();
+    for (k, v) in foreign {
+        fmap.insert(k.trim().to_ascii_uppercase(), v.clone());
     }
-    let sig = vm.to_signal_set();
-    Ok(sig)
+    let state = std::mem::take(run);
+    let mut vm = eval::Vm::new_ctx(bars, params, functions, base_symbol, fmap, state);
+    if vm.run.action == 0.0 {
+        vm.run.action = 5.0;
+    }
+    if vm.run.bar_index < 0.0 {
+        vm.run.bar_index = if bars.is_empty() { -1.0 } else { (bars.len() - 1) as f64 };
+        vm.run.last_bar_in_range = vm.run.bar_index;
+    }
+    let res = (|| -> Result<SignalSet, StrategyError> {
+        for s in &prog.stmts {
+            match vm.exec_stmt(s)? {
+                Flow::Normal => {}
+                Flow::Return(_) => {
+                    return Err(err(0, 0, "return hanya boleh dipakai di dalam function"))
+                }
+                Flow::Break => return Err(err(0, 0, "break di luar loop")),
+                Flow::Continue => return Err(err(0, 0, "continue di luar loop")),
+            }
+        }
+        Ok(vm.to_signal_set())
+    })();
+    *run = vm.run;
+    res
+}
+
+/// Evaluasi formula dengan parameter + konteks multi-simbol.
+pub fn eval_formula_with_params_ctx(
+    code: &str,
+    base_symbol: &str,
+    bars: &[Bar],
+    params: &BTreeMap<String, f64>,
+    foreign: &HashMap<String, BarSeries>,
+    run: &mut RunState,
+) -> Result<SignalSet, StrategyError> {
+    eval_formula_ctx(code, base_symbol, bars, params, foreign, run)
 }
 
 /// Evaluasi formula dengan nilai parameter `Optimize()`/`Param()` tertentu.
@@ -161,9 +204,54 @@ pub fn eval_formula_with_params(
     eval_formula_impl(code, bars, params)
 }
 
+/// Evaluasi formula mode Custom Backtester (G11) dengan host engine.
+/// `bars` dipakai untuk BarCount/deret waktu yang dilihat script.
+pub fn eval_formula_custom(
+    code: &str,
+    bars: &[Bar],
+    params: &BTreeMap<String, f64>,
+    run: &mut RunState,
+    host: &mut dyn crate::backtester::BacktesterHost,
+) -> Result<SignalSet, StrategyError> {
+    let prog = parse_statements(code)?;
+    let mut functions = HashMap::new();
+    for f in &prog.functions {
+        functions.insert(f.name.to_ascii_uppercase(), f.clone());
+    }
+    let state = std::mem::take(run);
+    let mut vm = eval::Vm::new_ctx(bars, params, functions, "", HashMap::new(), state);
+    vm.set_host(host);
+    let res = (|| -> Result<SignalSet, StrategyError> {
+        for s in &prog.stmts {
+            match vm.exec_stmt(s)? {
+                Flow::Normal => {}
+                Flow::Return(_) => return Err(err(0, 0, "return hanya boleh dipakai di dalam function")),
+                Flow::Break => return Err(err(0, 0, "break di luar loop")),
+                Flow::Continue => return Err(err(0, 0, "continue di luar loop")),
+            }
+        }
+        Ok(vm.to_signal_set())
+    })();
+    *run = vm.run;
+    res
+}
+
 /// Evaluasi formula dengan nilai default `Optimize()`/`Param()`.
 pub fn eval_formula(code: &str, bars: &[Bar]) -> Result<SignalSet, StrategyError> {
     eval_formula_impl(code, bars, &BTreeMap::new())
+}
+
+/// Ambil direktif backtest (`SetOption`, `ApplyStop`, `OptimizerSetEngine/Option`, ...)
+/// tanpa menjalankan backtest. Dipakai optimizer untuk membaca direktif optimizer.
+pub fn eval_formula_directives(
+    code: &str,
+    bars: &[Bar],
+    params: &BTreeMap<String, f64>,
+) -> Result<crate::TradeDirectives, StrategyError> {
+    let mut run = RunState::default();
+    run.action = 1.0; // actionIndicator: lewati cabang custom backtester
+    let sig = eval_formula_ctx(code, "", bars, params, &HashMap::new(), &mut run)?;
+    Ok(sig.directives)
 }
 
 #[cfg(test)]

@@ -181,6 +181,19 @@
               <code>ScaleOut</code> menutup seluruh leg simbol (alasan <code>scale_out</code>). Setiap leg tampil sebagai trade dengan kolom <strong>Leg</strong> dan <strong>Avg Entry</strong> di tab Trade.
               Template <em>Scaling multi-leg (portofolio)</em> tersedia di daftar Template formula.
             </div>
+            <div class="formula-hint">
+              <strong>Multi-simbol (G12):</strong> <code>Foreign("BBCA","C")</code>, <code>SetForeign("BBCA")</code>, <code>StaticVarSet/Get/Add/Inc/SetText</code>,
+              <code>AddToComposite(C,"~COMP","C",atcFlagEnableInBacktest)</code>, Scan/Explore <code>Filter</code>/<code>AddColumn</code>/<code>AddTextColumn</code>/<code>SetSortColumns</code>,
+              <code>Plot</code>/<code>PlotShapes</code>, <code>Status("action")</code>.
+            </div>
+            <div class="formula-hint">
+              <strong>Custom backtester (G11):</strong> <code>bo = GetBacktesterObject()</code> tersedia di cabang
+              <code>Status("action") == actionPortfolio</code> dan <code>actionBacktest</code>; metode
+              <code>PreProcess()</code>, <code>HandleStops()</code>, <code>ProcessTradeSignals(i)</code>, <code>PostProcess()</code>,
+              <code>EnterTrade/ExitTrade/ScaleTrade/CancelPendingOrders</code>, <code>GetFirstTrade/GetNextTrade</code>,
+              properti <code>Cash/Equity/Stats</code>, dan <code>AddCustomMetric(nama, nilai, combineSum|Max|Min|Avg|Last)</code>.
+              Template <em>Custom backtester (actionPortfolio)</em> dan <em>Custom backtester (actionBacktest)</em> tersedia.
+            </div>
           </div>
         {/if}
       </div>

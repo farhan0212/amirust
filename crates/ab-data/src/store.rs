@@ -195,6 +195,18 @@ impl Store {
         Ok(out)
     }
 
+    /// Muat semua deret simbol yang tersimpan (untuk Foreign/multi-simbol).
+    pub fn load_all_series(&self) -> DataResult<Vec<ab_core::BarSeries>> {
+        let list = self.list_series()?;
+        let mut out = Vec::with_capacity(list.len());
+        for info in list {
+            if let Ok((_inst, series, _meta)) = self.load_series(&info.symbol) {
+                out.push(series);
+            }
+        }
+        Ok(out)
+    }
+
     pub fn delete_series(&self, symbol: &str) -> DataResult<()> {
         let key = Self::key(symbol);
         let _ = fs::remove_file(self.bars_path(&key));

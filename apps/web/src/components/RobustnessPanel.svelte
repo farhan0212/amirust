@@ -47,6 +47,7 @@
     return e instanceof Error ? e.message : String(e);
   }
   function objectiveLabel(o: Objective): string {
+    if (typeof o === 'string' && o.startsWith('custom:')) return 'Custom: ' + o.slice(7);
     return OBJECTIVES.find((x) => x.value === o)?.label ?? o;
   }
   function r4(v: number): number {
@@ -440,7 +441,10 @@
         <div class="robust-result">
           <div class="robust-summary">
             <span>
-              <strong>{gridResult.evaluated}</strong> dievaluasi
+              <strong>{gridResult.engine ?? 'grid'}</strong>
+              {#if gridResult.runs}· Runs {gridResult.runs}{/if}
+              {#if gridResult.max_eval}· MaxEval {gridResult.max_eval}{/if}
+              · <strong>{gridResult.evaluated}</strong> dievaluasi
               {#if gridResult.skipped > 0}· <span class="muted">{gridResult.skipped} dilewati (kombinasi invalid)</span>{/if}
               · {gridResult.elapsed_ms} ms · {gridResult.bars_count} bar ({formatDate(gridResult.start_ts)} s.d. {formatDate(gridResult.end_ts)})
             </span>

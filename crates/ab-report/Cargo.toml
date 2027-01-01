@@ -7,3 +7,4 @@ edition.workspace = true
 ab-core = { path = "../ab-core" }
 ab-engine = { path = "../ab-engine" }
 serde_json = { workspace = true }
+printpdf = "0.7"

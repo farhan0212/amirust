@@ -42,6 +42,10 @@ pub enum ExprKind {
     Ternary(Box<Expr>, Box<Expr>, Box<Expr>),
     Call(String, Vec<Expr>),
     Index(Box<Expr>, Box<Expr>),
+    /// Akses properti objek: `obj.Field`.
+    Member(Box<Expr>, String),
+    /// Panggilan method objek: `obj.Method(args)`.
+    MethodCall(Box<Expr>, String, Vec<Expr>),
 }
 
 #[derive(Clone, Debug)]
@@ -107,6 +111,13 @@ pub enum Stmt {
         col: usize,
     },
     Block(Vec<Stmt>),
+    /// Assignment properti objek: `obj.Field = value` (target harus ExprKind::Member).
+    PropAssign {
+        target: Expr,
+        expr: Expr,
+        line: usize,
+        col: usize,
+    },
     ExprStmt(Expr),
 }
 

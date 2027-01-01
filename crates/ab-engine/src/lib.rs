@@ -2,12 +2,15 @@
 //! eksekusi anti look-ahead, biaya realistis, ledger kas, dan metrik lengkap.
 
 use ab_core::{
-    time, BacktestConfig, Bar, BarSeries, CommissionModel, Instrument, RunManifest,
-    SizingModel, SlippageModel, StrategySelection, Side,
+    time, BacktestConfig, Bar, BarSeries, CommissionModel, FillRecord, Instrument, OrderExecutionConfig,
+    OrderRecord, OrderState, OrderType, RunManifest, Side, SizingModel, SlippageModel, StrategySelection,
+    TimeInForce,
 };
 use ab_strategy::{SignalSet, StopKind, StopMode, StopSpec, ENGINE_VERSION};
 use serde::{Deserialize, Serialize};
 
+pub mod custom;
+pub mod execution;
 pub mod metrics;
 pub mod portfolio;
 
@@ -130,6 +133,21 @@ pub struct BacktestResult {
     /// Jumlah kejadian ukuran trade dipotong oleh MaxTraded.
     #[serde(default)]
     pub max_traded_hits: u64,
+    /// Total bunga kas yang diterima (InterestRate).
+    #[serde(default)]
+    pub interest_earned: f64,
+    /// Total bunga pinjaman margin yang dibayar.
+    #[serde(default)]
+    pub interest_charged: f64,
+    /// Statistik terpisah All/Long/Short.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub split_metrics: Option<metrics::SplitMetrics>,
+    /// Jejak audit order (limit/stop/partial fill). Kosong untuk run lama.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub orders: Vec<OrderRecord>,
+    /// Metrik kustom hasil AddCustomMetric pada Custom Backtester (G11).
+    #[serde(default, skip_serializing_if = "std::collections::BTreeMap::is_empty")]
+    pub custom_metrics: std::collections::BTreeMap<String, f64>,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -153,6 +171,19 @@ struct Pending {
     hint_amount: Option<f64>,
     /// Jika Some, pending close ini adalah hasil stop ExitAtStop=2 (isi di open bar berikutnya).
     stop_reason: Option<&'static str>,
+    /// Jenis order efektif & harga limit/stop (dari formula/config pada bar sinyal).
+    order_type: OrderType,
+    limit_price: Option<f64>,
+    stop_price: Option<f64>,
+    /// Bar pertama order eligible dieksekusi.
+    target: usize,
+    /// Indeks record order di `Sim.orders` dan qty target yang sudah ditetapkan.
+    order_id: Option<usize>,
+    qty_target: Option<f64>,
+    filled_qty: f64,
+    /// Masa berlaku: true = tetap pending sampai terisi/batal/expired.
+    gtc: bool,
+    max_pending_bars: Option<u32>,
 }
 
 #[derive(Clone, Debug)]
@@ -164,11 +195,13 @@ struct OpenPos {
     entry_commission: f64,
     entry_slippage: f64,
     entry_index: usize,
+    /// Margin yang ditahan saat entry futures (0 untuk saham biasa).
+    margin: f64,
 }
 
-struct Sim<'a> {
-    cfg: &'a BacktestConfig,
-    inst: &'a Instrument,
+struct Sim {
+    cfg: BacktestConfig,
+    inst: Instrument,
     cash: f64,
     position_qty: f64, // bertanda: >0 long, <0 short
     open: Option<OpenPos>,
@@ -184,18 +217,53 @@ struct Sim<'a> {
     early_exit_bars: usize,
     early_exit_days: usize,
     early_exit_fee_pct: f64,
+    futures_mode: bool,
+    account_margin: f64,
+    margin_deposit: f64,
+    point_value: f64,
+    tick_size: f64,
+    min_shares: f64,
+    min_pos_value: f64,
+    interest_rate_pct: f64,
+    commission_mode: Option<u8>,
+    interest_earned: f64,
+    interest_charged: f64,
+    orders: Vec<OrderRecord>,
 }
 
-impl<'a> Sim<'a> {
+impl Sim {
     fn commission(&self, side: Side, price: f64, qty: f64) -> f64 {
-        self.cfg.commission.fee(side, price, qty)
+        let model = match self.commission_mode {
+            Some(1) => match &self.cfg.commission {
+                m @ CommissionModel::Percent { .. } => m.clone(),
+                _ => CommissionModel::Percent { buy_pct: 0.15, sell_pct: 0.25, min_fee: 0.0 },
+            },
+            Some(2) => match &self.cfg.commission {
+                m @ CommissionModel::PerShare { .. } => m.clone(),
+                _ => CommissionModel::PerShare { per_share: 0.0, min_fee: 0.0 },
+            },
+            Some(3) => match &self.cfg.commission {
+                m @ CommissionModel::Fixed { .. } => m.clone(),
+                _ => CommissionModel::Fixed { per_trade: 0.0 },
+            },
+            _ => self.cfg.commission.clone(),
+        };
+        model.fee(side, price, qty)
     }
 
     fn fill_price(&self, side: Side, base: f64) -> f64 {
-        let tick = self.inst.tick_for_price(base);
+        let tick = if self.tick_size > 0.0 {
+            self.tick_size
+        } else {
+            self.inst.tick_for_price(base)
+        };
         let p = self.cfg.slippage.adjust(side, base, tick);
         if p.is_finite() && p > 0.0 {
-            p
+            if self.tick_size > 0.0 {
+                ab_core::round_to_tick(p, self.tick_size)
+            } else {
+                p
+            }
         } else {
             base
         }
@@ -203,6 +271,19 @@ impl<'a> Sim<'a> {
 
     fn is_flat(&self) -> bool {
         self.position_qty == 0.0
+    }
+
+    fn equity_at(&self, price: f64) -> f64 {
+        if self.futures_mode {
+            if let Some(op) = &self.open {
+                let unreal = match op.side {
+                    Side::Buy => (price - op.entry_price) * op.qty * self.point_value,
+                    Side::Sell => (op.entry_price - price) * op.qty * self.point_value,
+                };
+                return self.cash + op.margin + unreal;
+            }
+        }
+        self.cash + self.position_qty * price
     }
 
     fn settle_cash(&mut self, now_ts: i64) {
@@ -250,7 +331,9 @@ impl<'a> Sim<'a> {
         hint_pct: Option<f64>,
         hint_amount: Option<f64>,
     ) -> f64 {
-        let lot = if self.inst.lot_size > 0 {
+        let lot = if self.futures_mode {
+            1.0
+        } else if self.inst.lot_size > 0 {
             self.inst.lot_size as f64
         } else {
             1.0
@@ -300,76 +383,121 @@ impl<'a> Sim<'a> {
         qty.max(0.0)
     }
 
-    fn open_position(
+    /// Buka posisi atau tambah qty ke posisi existing searah (partial fill lanjutan).
+    /// `qty` sudah dalam satuan lot yang benar.
+    fn open_position_qty(
         &mut self,
         kind: PendingKind,
         base: f64,
         ts: i64,
         bar_idx: usize,
-        hint_pct: Option<f64>,
-        hint_amount: Option<f64>,
-        fill_bar_volume: f64,
-    ) {
-        if !self.is_flat() {
-            return;
-        }
+        qty: f64,
+    ) -> bool {
         let (side, sign) = match kind {
             PendingKind::OpenLong => (Side::Buy, 1.0),
             PendingKind::OpenShort => (Side::Sell, -1.0),
-            _ => return,
+            _ => return false,
         };
-        let fill = self.fill_price(side, base);
-        let mut qty = self.calc_qty(fill, hint_pct, hint_amount);
-        if qty <= 0.0 || !qty.is_finite() {
-            return;
+        if !(qty.is_finite() && qty > 0.0) {
+            return false;
         }
-        let lot = if self.inst.lot_size > 0 { self.inst.lot_size as f64 } else { 1.0 };
-        qty = self.apply_max_traded(qty, fill_bar_volume, lot);
-        if qty <= 0.0 || !qty.is_finite() {
-            return;
+        if let Some(op) = &self.open {
+            if op.side != side {
+                return false;
+            }
+        }
+        let fill = self.fill_price(side, base);
+        if !(fill.is_finite() && fill > 0.0) {
+            return false;
         }
         let fee = self.commission(side, fill, qty);
         let slip_cost = (fill - base).abs() * qty;
-        if side == Side::Buy {
+        let margin = if self.futures_mode {
+            let per_contract = if self.margin_deposit > 0.0 {
+                self.margin_deposit
+            } else {
+                fill * self.account_margin / 100.0
+            };
+            per_contract * qty
+        } else {
+            0.0
+        };
+        if self.futures_mode {
+            let need = margin + fee;
+            if need > self.cash + 1e-6 {
+                return false;
+            }
+            self.cash -= need;
+        } else if side == Side::Buy {
             let total = fill * qty + fee;
             if total > self.cash + 1e-6 {
-                return; // tidak cukup kas
+                return false;
             }
             self.cash -= total;
         } else {
-            // short: proceeds may be subject to settlement delay
             let proceeds = fill * qty - fee;
             self.add_settleable_cash(proceeds, ts);
         }
-        self.position_qty = sign * qty;
-        self.open = Some(OpenPos {
-            qty,
-            side,
-            entry_price: fill,
-            entry_ts: ts,
-            entry_commission: fee,
-            entry_slippage: slip_cost,
-            entry_index: bar_idx,
-        });
+        match self.open.as_mut() {
+            Some(op) => {
+                // Tambah ke posisi existing: harga entry rata-rata tertimbang.
+                let total_qty = op.qty + qty;
+                op.entry_price = (op.entry_price * op.qty + fill * qty) / total_qty;
+                op.qty = total_qty;
+                op.entry_commission += fee;
+                op.entry_slippage += slip_cost;
+                op.margin += margin;
+            }
+            None => {
+                self.open = Some(OpenPos {
+                    qty,
+                    side,
+                    entry_price: fill,
+                    entry_ts: ts,
+                    entry_commission: fee,
+                    entry_slippage: slip_cost,
+                    entry_index: bar_idx,
+                    margin,
+                });
+            }
+        }
+        self.position_qty = sign * self.open.as_ref().map(|o| o.qty).unwrap_or(0.0);
         self.total_commission += fee;
         self.total_slippage += slip_cost;
+        true
     }
 
     fn close_position(&mut self, base: f64, ts: i64, bar_idx: usize, reason: &str) {
+        self.close_position_qty(base, ts, bar_idx, reason, None);
+    }
+
+    /// Tutup sebagian (`qty_opt = Some`) atau seluruh posisi. Trade dicatat per
+    /// potongan exit; komisi entry dialokasikan proporsional terhadap qty.
+    fn close_position_qty(
+        &mut self,
+        base: f64,
+        ts: i64,
+        bar_idx: usize,
+        reason: &str,
+        qty_opt: Option<f64>,
+    ) -> f64 {
         let Some(op) = self.open.clone() else {
-            return;
+            return 0.0;
         };
         if self.is_flat() {
-            return;
+            return 0.0;
         }
+        let qty = qty_opt.unwrap_or(op.qty).min(op.qty);
+        if !(qty.is_finite() && qty > 0.0) {
+            return 0.0;
+        }
+        let frac = (qty / op.qty).clamp(0.0, 1.0);
         let close_side = match op.side {
             Side::Buy => Side::Sell,
             Side::Sell => Side::Buy,
         };
         let fill = self.fill_price(close_side, base);
-        let qty = op.qty;
         let mut fee = self.commission(close_side, fill, qty);
-        // Early exit fee: persen dari nilai exit, ditambahkan ke komisi.
         let held_bars = bar_idx.saturating_sub(op.entry_index);
         let held_days = ((ts - op.entry_ts) / 86_400_000).max(0) as usize;
         let early = (self.early_exit_bars > 0 && held_bars < self.early_exit_bars)
@@ -381,22 +509,33 @@ impl<'a> Sim<'a> {
             }
         }
         let slip_cost = (fill - base).abs() * qty;
-        match op.side {
-            Side::Buy => {
-                // jual posisi long
-                let proceeds = fill * qty - fee;
-                self.add_settleable_cash(proceeds, ts);
+        let gross = if self.futures_mode {
+            match op.side {
+                Side::Buy => (fill - op.entry_price) * qty * self.point_value,
+                Side::Sell => (op.entry_price - fill) * qty * self.point_value,
             }
-            Side::Sell => {
-                // tutup short (beli kembali) - kas keluar sekarang
-                self.cash -= fill * qty + fee;
+        } else {
+            match op.side {
+                Side::Buy => (fill - op.entry_price) * qty,
+                Side::Sell => (op.entry_price - fill) * qty,
+            }
+        };
+        if self.futures_mode {
+            self.cash += op.margin * frac + gross - fee;
+        } else {
+            match op.side {
+                Side::Buy => {
+                    let proceeds = fill * qty - fee;
+                    self.add_settleable_cash(proceeds, ts);
+                }
+                Side::Sell => {
+                    self.cash -= fill * qty + fee;
+                }
             }
         }
-        let gross = match op.side {
-            Side::Buy => (fill - op.entry_price) * qty,
-            Side::Sell => (op.entry_price - fill) * qty,
-        };
-        let commission = op.entry_commission + fee;
+        let entry_commission_part = op.entry_commission * frac;
+        let entry_slip_part = op.entry_slippage * frac;
+        let commission = entry_commission_part + fee;
         let pnl = gross - commission;
         let denom = op.entry_price * qty;
         let pnl_pct = if denom > 0.0 { pnl / denom } else { 0.0 };
@@ -414,7 +553,7 @@ impl<'a> Sim<'a> {
             pnl: finite(pnl),
             pnl_pct: finite(pnl_pct),
             commission: finite(commission),
-            slippage: finite(op.entry_slippage + slip_cost),
+            slippage: finite(entry_slip_part + slip_cost),
             bars_held: held_bars,
             exit_reason: reason.into(),
             exit_reason_code: exit_reason_code(reason),
@@ -425,21 +564,23 @@ impl<'a> Sim<'a> {
         });
         self.total_commission += fee;
         self.total_slippage += slip_cost;
-        self.position_qty = 0.0;
-        self.open = None;
+        let remain = op.qty - qty;
+        if remain <= 1e-9 {
+            self.position_qty = 0.0;
+            self.open = None;
+        } else if let Some(o) = self.open.as_mut() {
+            o.qty = remain;
+            o.entry_commission -= entry_commission_part;
+            o.entry_slippage -= entry_slip_part;
+            o.margin -= o.margin * frac;
+            self.position_qty = match o.side {
+                Side::Buy => o.qty,
+                Side::Sell => -o.qty,
+            };
+        }
+        qty
     }
 
-    fn fill_pending(&mut self, p: Pending, base: f64, ts: i64, bar_idx: usize, fill_bar_volume: f64) {
-        match p.kind {
-            PendingKind::OpenLong | PendingKind::OpenShort => {
-                self.open_position(p.kind, base, ts, bar_idx, p.hint_pct, p.hint_amount, fill_bar_volume)
-            }
-            PendingKind::CloseLong | PendingKind::CloseShort => {
-                let reason = p.stop_reason.unwrap_or("signal");
-                self.close_position(base, ts, bar_idx, reason)
-            }
-        }
-    }
 }
 
 fn finite(x: f64) -> f64 {
@@ -516,6 +657,422 @@ fn delay_index(kind: PendingKind) -> usize {
 /// Harga eksekusi per sisi dari formula (BuyPrice/SellPrice/ShortPrice/CoverPrice),
 /// fallback ke harga timing engine bila tidak diset/tidak valid di bar tsb.
 /// Jika `bound_bar` Some, harga kustom dijepit ke [Low,High] bar tsb (PriceBoundChecking).
+fn resolve_order_config(sig: &SignalSet, cfg: &BacktestConfig) -> OrderExecutionConfig {
+    let mut oc = cfg.order_execution.clone().unwrap_or_default();
+    let d = &sig.directives;
+    if let Some(v) = d.order_type {
+        oc.order_type = OrderType::from_code(v as f64).unwrap_or(OrderType::Market);
+    }
+    if let Some(v) = d.time_in_force {
+        oc.time_in_force = if v != 0 { TimeInForce::Gtc } else { TimeInForce::Day };
+    }
+    if let Some(v) = d.max_volume_pct {
+        oc.max_volume_pct = Some(v);
+    }
+    if let Some(v) = d.min_fill_qty {
+        oc.min_fill_qty = Some(v);
+    }
+    if let Some(v) = d.allow_partial_fills {
+        oc.allow_partial_fills = v;
+    }
+    if let Some(v) = d.max_pending_bars {
+        oc.max_pending_bars = Some(v);
+    }
+    oc
+}
+
+fn side_order_arrays(
+    sig: &SignalSet,
+    kind: PendingKind,
+    _idx: usize,
+) -> (Option<&Vec<f64>>, Option<&Vec<f64>>, Option<&Vec<f64>>) {
+    match kind {
+        PendingKind::OpenLong => (
+            sig.buy_order_type.as_ref(),
+            sig.buy_limit_price.as_ref(),
+            sig.buy_stop_price.as_ref(),
+        ),
+        PendingKind::CloseLong => (
+            sig.sell_order_type.as_ref(),
+            sig.sell_limit_price.as_ref(),
+            sig.sell_stop_price.as_ref(),
+        ),
+        PendingKind::OpenShort => (
+            sig.short_order_type.as_ref(),
+            sig.short_limit_price.as_ref(),
+            sig.short_stop_price.as_ref(),
+        ),
+        PendingKind::CloseShort => (
+            sig.cover_order_type.as_ref(),
+            sig.cover_limit_price.as_ref(),
+            sig.cover_stop_price.as_ref(),
+        ),
+    }
+}
+
+fn order_spec_at(
+    sig: &SignalSet,
+    kind: PendingKind,
+    idx: usize,
+    oc: &OrderExecutionConfig,
+) -> (OrderType, Option<f64>, Option<f64>) {
+    let (tarr, larr, sarr) = side_order_arrays(sig, kind, idx);
+    let ot = tarr
+        .and_then(|v| v.get(idx).copied())
+        .and_then(OrderType::from_code)
+        .unwrap_or(oc.order_type);
+    let limit = larr
+        .and_then(|v| v.get(idx).copied())
+        .filter(|x| x.is_finite() && *x > 0.0);
+    let stop = sarr
+        .and_then(|v| v.get(idx).copied())
+        .filter(|x| x.is_finite() && *x > 0.0);
+    (ot, limit, stop)
+}
+
+fn side_of_kind(kind: PendingKind) -> Side {
+    match kind {
+        PendingKind::OpenLong | PendingKind::CloseShort => Side::Buy,
+        PendingKind::OpenShort | PendingKind::CloseLong => Side::Sell,
+    }
+}
+
+/// Buat `Pending` (order) lengkap dengan record audit di `sim.orders`.
+#[allow(clippy::too_many_arguments)]
+fn make_pending(
+    sim: &mut Sim,
+    sig: &SignalSet,
+    oc: &OrderExecutionConfig,
+    kind: PendingKind,
+    hint_pct: Option<f64>,
+    hint_amount: Option<f64>,
+    stop_reason: Option<&'static str>,
+    signal_t: usize,
+    target: usize,
+    created_ts: i64,
+    symbol: Option<String>,
+) -> Pending {
+    // Order stop ExitAtStop=2 selalu market di open bar berikutnya.
+    let (ot, limit, stop) = if stop_reason.is_some() {
+        (OrderType::Market, None, None)
+    } else {
+        order_spec_at(sig, kind, signal_t, oc)
+    };
+    let purpose = if stop_reason.is_some() {
+        "stop"
+    } else if kind.is_open() {
+        "entry"
+    } else {
+        "exit"
+    };
+    let side = match side_of_kind(kind) {
+        Side::Buy => "buy",
+        Side::Sell => "sell",
+    };
+    let order_id = sim.orders.len();
+    sim.orders.push(OrderRecord {
+        id: order_id + 1,
+        symbol,
+        side: side.into(),
+        purpose: purpose.into(),
+        order_type: ot,
+        state: OrderState::Pending,
+        qty: 0.0,
+        filled_qty: 0.0,
+        limit_price: limit,
+        stop_price: stop,
+        created_ts,
+        last_fill_ts: None,
+        avg_fill_price: 0.0,
+        fills: Vec::new(),
+        reason: String::new(),
+    });
+    Pending {
+        kind,
+        hint_pct,
+        hint_amount,
+        stop_reason,
+        order_type: ot,
+        limit_price: limit,
+        stop_price: stop,
+        target,
+        order_id: Some(order_id),
+        qty_target: None,
+        filled_qty: 0.0,
+        gtc: oc.time_in_force == TimeInForce::Gtc,
+        max_pending_bars: oc.max_pending_bars,
+    }
+}
+
+fn record_fill(
+    sim: &mut Sim,
+    order_id: usize,
+    ts: i64,
+    qty: f64,
+    price: f64,
+    commission: f64,
+    slippage: f64,
+    state: OrderState,
+) {
+    if let Some(o) = sim.orders.get_mut(order_id) {
+        o.filled_qty += qty;
+        o.last_fill_ts = Some(ts);
+        let total = o.filled_qty;
+        if total > 0.0 {
+            o.avg_fill_price = (o.avg_fill_price * (total - qty) + price * qty) / total;
+        }
+        o.fills.push(FillRecord { ts, qty, price, commission, slippage });
+        if o.filled_qty + 1e-9 >= o.qty {
+            o.state = OrderState::Filled;
+        } else {
+            o.state = state;
+        }
+    }
+}
+
+fn finish_order(sim: &mut Sim, order_id: usize, state: OrderState, reason: &str) {
+    if let Some(o) = sim.orders.get_mut(order_id) {
+        if o.state != OrderState::Filled {
+            o.state = state;
+            if !reason.is_empty() {
+                o.reason = reason.into();
+            }
+        }
+    }
+}
+
+/// Proses satu order pada bar `t`. Mengembalikan `true` bila order tetap
+/// pending untuk bar berikutnya (GTC dan belum penuh/expired).
+#[allow(clippy::too_many_arguments)]
+fn process_order(
+    sim: &mut Sim,
+    mut p: Pending,
+    sig: &SignalSet,
+    oc: &OrderExecutionConfig,
+    bar: &Bar,
+    t: usize,
+    price_at_open: bool,
+    force_market_open: bool,
+) -> Option<Pending> {
+    // Cek umur order (GTC).
+    if t > p.target {
+        if let Some(maxb) = p.max_pending_bars {
+            if (t - p.target) as u32 >= maxb {
+                if let Some(id) = p.order_id {
+                    finish_order(sim, id, OrderState::Expired, "max_pending_bars");
+                }
+                return None;
+            }
+        }
+    }
+    let order_id = p.order_id;
+    let side = side_of_kind(p.kind);
+    let kind_idx = p.target.max(t);
+    let fallback = if force_market_open {
+        bar.open
+    } else if price_at_open {
+        bar.open
+    } else {
+        bar.close
+    };
+    let base = if force_market_open {
+        if bar.open.is_finite() && bar.open > 0.0 { Some(bar.open) } else { None }
+    } else {
+        let bound = if sig.directives.price_bound_checking { Some(bar) } else { None };
+        let fb = price_for_kind(sig, p.kind, t, fallback, bound);
+        if !(fb.is_finite() && fb > 0.0) {
+            None
+        } else {
+            crate::execution::match_price(side, p.order_type, p.limit_price, p.stop_price, bar, fb)
+        }
+    };
+    let Some(base) = base else {
+        // Tidak tersentuh di bar ini.
+        if p.gtc {
+            return Some(p);
+        }
+        if let Some(id) = order_id {
+            finish_order(sim, id, OrderState::Expired, "not_filled");
+        }
+        return None;
+    };
+    let _ = kind_idx;
+
+    let lot = if sim.futures_mode {
+        1.0
+    } else if sim.inst.lot_size > 0 {
+        sim.inst.lot_size as f64
+    } else {
+        1.0
+    };
+    let mut progressed = false;
+    if p.kind.is_open() {
+        // Tentukan qty target saat percobaan fill pertama.
+        if p.qty_target.is_none() {
+            let fill_px = sim.fill_price(side, base);
+            let mut target = sim.calc_qty(fill_px, p.hint_pct, p.hint_amount);
+            target = sim.apply_max_traded(target, bar.volume, lot);
+            if target > 0.0 {
+                if sim.min_shares > 0.0 && target < sim.min_shares - 1e-9 {
+                    target = 0.0;
+                }
+                if sim.min_pos_value > 0.0 && fill_px * target < sim.min_pos_value - 1e-9 {
+                    target = 0.0;
+                }
+            }
+            if target <= 0.0 {
+                if let Some(id) = order_id {
+                    finish_order(sim, id, OrderState::Rejected, "qty_tidak_valid_atau_kas_kurang");
+                }
+                return None;
+            }
+            p.qty_target = Some(target);
+            if let Some(id) = order_id {
+                if let Some(o) = sim.orders.get_mut(id) {
+                    o.qty = target;
+                }
+            }
+        }
+        let target = p.qty_target.unwrap_or(0.0);
+        let remaining = (target - p.filled_qty).max(0.0);
+        if remaining <= 1e-9 {
+            if let Some(id) = order_id {
+                finish_order(sim, id, OrderState::Filled, "");
+            }
+            return None;
+        }
+        let qty = crate::execution::fill_qty(
+            remaining,
+            bar.volume,
+            oc.max_volume_pct,
+            oc.min_fill_qty,
+            oc.allow_partial_fills,
+            lot,
+        );
+        if qty > 0.0 && sim.open_position_qty(p.kind, base, bar.ts, t, qty) {
+            progressed = true;
+            p.filled_qty += qty;
+            let fill_px = sim.fill_price(side, base);
+            let fee = sim.commission(side, fill_px, qty);
+            let slip = (fill_px - base).abs() * qty;
+            if let Some(id) = order_id {
+                record_fill(
+                    sim,
+                    id,
+                    bar.ts,
+                    qty,
+                    fill_px,
+                    fee,
+                    slip,
+                    if p.filled_qty + 1e-9 >= target {
+                        OrderState::Filled
+                    } else {
+                        OrderState::PartiallyFilled
+                    },
+                );
+            }
+            if p.filled_qty + 1e-9 >= target {
+                return None;
+            }
+        }
+    } else {
+        // Exit: qty target = qty posisi saat percobaan pertama (kecuali sudah ditetapkan).
+        let Some(op) = sim.open.clone() else {
+            if let Some(id) = order_id {
+                finish_order(sim, id, OrderState::Cancelled, "posisi_sudah_tutup");
+            }
+            return None;
+        };
+        if p.qty_target.is_none() {
+            p.qty_target = Some(op.qty);
+            if let Some(id) = order_id {
+                if let Some(o) = sim.orders.get_mut(id) {
+                    o.qty = op.qty;
+                }
+            }
+        }
+        let target = p.qty_target.unwrap_or(op.qty).min(op.qty);
+        let remaining = (target - p.filled_qty).max(0.0);
+        if remaining <= 1e-9 {
+            if let Some(id) = order_id {
+                finish_order(sim, id, OrderState::Filled, "");
+            }
+            return None;
+        }
+        let qty = crate::execution::fill_qty(
+            remaining,
+            bar.volume,
+            oc.max_volume_pct,
+            oc.min_fill_qty,
+            oc.allow_partial_fills,
+            lot,
+        );
+        if qty > 0.0 {
+            let reason = p.stop_reason.unwrap_or("signal");
+            let closed = if oc.allow_partial_fills {
+                sim.close_position_qty(base, bar.ts, t, reason, Some(qty))
+            } else {
+                sim.close_position(base, bar.ts, t, reason);
+                sim.trades.last().map(|tr| tr.qty).unwrap_or(0.0)
+            };
+            if closed > 0.0 {
+                progressed = true;
+                p.filled_qty += closed;
+                let fill_px = sim.fill_price(side, base);
+                let fee = sim.commission(side, fill_px, closed);
+                let slip = (fill_px - base).abs() * closed;
+                if let Some(id) = order_id {
+                    record_fill(
+                        sim,
+                        id,
+                        bar.ts,
+                        closed,
+                        fill_px,
+                        fee,
+                        slip,
+                        if p.filled_qty + 1e-9 >= target {
+                            OrderState::Filled
+                        } else {
+                            OrderState::PartiallyFilled
+                        },
+                    );
+                }
+                if p.filled_qty + 1e-9 >= target {
+                    return None;
+                }
+            }
+        }
+    }
+
+    let _ = progressed;
+    if p.gtc {
+        if let Some(maxb) = p.max_pending_bars {
+            if (t - p.target) as u32 + 1 >= maxb {
+                if let Some(id) = order_id {
+                    finish_order(sim, id, OrderState::Expired, "max_pending_bars");
+                }
+                return None;
+            }
+        }
+        return Some(p);
+    }
+    // Day: sisa yang belum terisi kedaluwarsa di akhir bar.
+    if let Some(id) = order_id {
+        let state = if p.filled_qty > 0.0 {
+            OrderState::PartiallyFilled
+        } else {
+            OrderState::Expired
+        };
+        finish_order(sim, id, state, if p.filled_qty > 0.0 { "sisa_expired" } else { "not_filled" });
+        if state == OrderState::PartiallyFilled {
+            if let Some(o) = sim.orders.get_mut(id) {
+                o.state = OrderState::Expired;
+            }
+        }
+    }
+    None
+}
+
 fn price_for_kind(sig: &SignalSet, kind: PendingKind, t: usize, fallback: f64, bound_bar: Option<&Bar>) -> f64 {
     let arr = match kind {
         PendingKind::OpenLong => &sig.buy_price,
@@ -970,7 +1527,7 @@ pub(crate) fn evaluate_stops(
                     let bars_n = stop_amount(spec, t, op.entry_index);
                     if bars_n.is_finite() && bars_n >= 1.0 {
                         if held >= bars_n.round() as usize && bar.close.is_finite() && bar.close > 0.0 {
-                            let (fill, defer) = match spec.exit_at_stop {
+                            let (fill, _defer) = match spec.exit_at_stop {
                                 0 => (bar.close, false),
                                 2 => (bar.close, true), // akan diisi open bar berikutnya oleh caller (pakai flag)
                                 _ => (bar.close, false),
@@ -1005,6 +1562,25 @@ pub fn run_backtest(
     adjusted: bool,
     benchmark: Option<&BarSeries>,
 ) -> Result<BacktestResult, EngineError> {
+    run_backtest_with_series(
+        symbol, instrument, bars, strategy, config, data_source, adjusted, benchmark, &[],
+    )
+}
+
+/// Seperti `run_backtest`, dengan deret simbol lain untuk `Foreign`/`SetForeign`/
+/// `AddToComposite`/`StaticVar*` (disimpan pada konteks run, tanpa state global).
+#[allow(clippy::too_many_arguments)]
+pub fn run_backtest_with_series(
+    symbol: &str,
+    instrument: &Instrument,
+    bars: &[Bar],
+    strategy: &StrategySelection,
+    config: &BacktestConfig,
+    data_source: Option<String>,
+    adjusted: bool,
+    benchmark: Option<&BarSeries>,
+    extra_series: &[BarSeries],
+) -> Result<BacktestResult, EngineError> {
     if bars.is_empty() {
         return Err(EngineError::NoData);
     }
@@ -1012,7 +1588,35 @@ pub fn run_backtest(
         return Err(EngineError::InvalidCapital);
     }
     let n = bars.len();
-    let sig = ab_strategy::generate(strategy, bars)?;
+    let mut foreign_map: std::collections::HashMap<String, BarSeries> = std::collections::HashMap::new();
+    foreign_map.insert(
+        symbol.trim().to_ascii_uppercase(),
+        BarSeries::new(symbol, adjusted, bars.to_vec()),
+    );
+    for s in extra_series {
+        foreign_map
+            .entry(s.symbol.trim().to_ascii_uppercase())
+            .or_insert_with(|| s.clone());
+    }
+    let mut run_state = ab_strategy::RunState::default();
+    run_state.action = 5.0; // actionBacktest
+    if let StrategySelection::Formula { code, params } = strategy {
+        let u = code.to_ascii_uppercase();
+        let is_custom_single = u.contains("GETBACKTESTEROBJECT")
+            && (u.contains("ACTIONBACKTEST")
+                || (!u.contains("ACTIONPORTFOLIO") && u.contains("STATUS")));
+        if is_custom_single {
+            // Evaluasi sinyal/direktif top-level dengan action indicator agar cabang custom dilewati.
+            run_state.action = 1.0;
+            let sig = ab_strategy::generate_with_ctx(strategy, symbol, bars, Some(&foreign_map), &mut run_state)?;
+            let warnings = run_state.warnings.clone();
+            return crate::custom::run_custom_single(
+                symbol, instrument, bars, sig, strategy, config, data_source, adjusted, benchmark,
+                warnings, code, params,
+            );
+        }
+    }
+    let sig = ab_strategy::generate_with_ctx(strategy, symbol, bars, Some(&foreign_map), &mut run_state)?;
 
     // Direktif formula (SetOption/SetTradeDelays/ApplyStop) -> konfigurasi efektif.
     let mut eff_cfg = config.clone();
@@ -1037,10 +1641,11 @@ pub fn run_backtest(
 
     // Default lama single-symbol: selalu shrink (kompatibel). SetOption override bila eksplisit.
     let allow_position_shrinking = sig.directives.allow_position_shrinking.unwrap_or(true);
+    let oc = resolve_order_config(&sig, &eff_cfg);
 
     let mut sim = Sim {
-        cfg: &eff_cfg,
-        inst: &eff_inst,
+        cfg: eff_cfg.clone(),
+        inst: eff_inst.clone(),
         cash: eff_cfg.initial_cash,
         position_qty: 0.0,
         open: None,
@@ -1055,34 +1660,67 @@ pub fn run_backtest(
         early_exit_bars: sig.directives.early_exit_bars,
         early_exit_days: sig.directives.early_exit_days,
         early_exit_fee_pct: sig.directives.early_exit_fee_pct,
+        futures_mode: sig.directives.futures_mode,
+        account_margin: sig.directives.account_margin,
+        margin_deposit: sig.directives.margin_deposit,
+        point_value: sig.directives.point_value,
+        tick_size: sig.directives.tick_size,
+        min_shares: sig.directives.min_shares,
+        min_pos_value: sig.directives.min_pos_value,
+        interest_rate_pct: sig.directives.interest_rate_pct,
+        commission_mode: sig.directives.commission_mode,
+        interest_earned: 0.0,
+        interest_charged: 0.0,
+        orders: Vec::new(),
     };
 
     let mut equity_curve: Vec<EquityPoint> = Vec::with_capacity(n);
     let mut schedule: Vec<Vec<Pending>> = (0..n).map(|_| Vec::new()).collect();
+    let mut active_orders: Vec<Pending> = Vec::new();
     let mut book: Option<RatchetBook> = None;
     let mut reentry_blocked_until: usize = 0;
 
     for t in 0..n {
         let bar = &bars[t];
-        // Settlement: dana jual yang sudah jatuh tempo menjadi tersedia.
-        sim.settle_cash(bar.ts);
-        // A. Eksekusi order yang dijadwalkan tiba pada bar ini.
-        let due = std::mem::take(&mut schedule[t]);
-        for p in due {
-            let fallback = if price_at_open { bar.open } else { bar.close };
-            let bound = if sig.directives.price_bound_checking { Some(bar) } else { None };
-            let base = price_for_kind(&sig, p.kind, t, fallback, bound);
-            if base.is_finite() && base > 0.0 {
-                // AllowSameBarExit: blok close yang jatuh tempo di bar entry.
-                let is_close = matches!(p.kind, PendingKind::CloseLong | PendingKind::CloseShort);
-                let same_bar = sim.open.as_ref().map(|op| op.entry_index == t).unwrap_or(false);
-                if is_close && !sig.directives.allow_same_bar_exit && same_bar {
-                    // abaikan exit; (pending hilang) - perilaku konservatif
-                } else {
-                    sim.fill_pending(p, base, bar.ts, t, bar.volume);
-                }
+        // Bunga: kas positif mendapat bunga, pinjaman margin dikenai bunga.
+        if sim.interest_rate_pct > 0.0 {
+            let daily = sim.interest_rate_pct / 100.0 / 252.0;
+            let earned = eff_cfg.initial_cash.max(0.0) * daily;
+            sim.interest_earned += earned;
+            sim.cash += earned;
+            if sim.futures_mode && sim.account_margin < 100.0 && !sim.is_flat() {
+                let notional = sim.position_qty.abs() * bar.close * sim.point_value;
+                let eq = sim.equity_at(bar.close);
+                let loan = (notional - eq).max(0.0);
+                let charged = loan * daily;
+                sim.interest_charged += charged;
+                sim.cash -= charged;
             }
         }
+        // Settlement: dana jual yang sudah jatuh tempo menjadi tersedia.
+        sim.settle_cash(bar.ts);
+        // A. Eksekusi order yang jatuh tempo / masih pending pada bar ini.
+        let due = std::mem::take(&mut schedule[t]);
+        active_orders.extend(due);
+        let mut still_active: Vec<Pending> = Vec::new();
+        for p in active_orders.drain(..) {
+            if p.target > t {
+                still_active.push(p);
+                continue;
+            }
+            let is_close = matches!(p.kind, PendingKind::CloseLong | PendingKind::CloseShort);
+            let same_bar = sim.open.as_ref().map(|op| op.entry_index == t).unwrap_or(false);
+            if is_close && !sig.directives.allow_same_bar_exit && same_bar {
+                if let Some(id) = p.order_id {
+                    finish_order(&mut sim, id, OrderState::Cancelled, "same_bar_exit_diblokir");
+                }
+                continue;
+            }
+            if let Some(rest) = process_order(&mut sim, p, &sig, &oc, bar, t, price_at_open, p.stop_reason.is_some()) {
+                still_active.push(rest);
+            }
+        }
+        active_orders = still_active;
         ensure_book(&sig, &mut book, sim.open.as_ref());
 
         // A2. Cek stop (ApplyStop) secara intraday pada bar ini, termasuk posisi
@@ -1098,12 +1736,11 @@ pub fn run_backtest(
                         let target = t + 1;
                         if target < n {
                             let kind = if op.side == Side::Buy { PendingKind::CloseLong } else { PendingKind::CloseShort };
-                            schedule[target].push(Pending {
-                                kind,
-                                hint_pct: None,
-                                hint_amount: None,
-                                stop_reason: Some(hit.reason),
-                            });
+                            let p = make_pending(
+                                &mut sim, &sig, &oc, kind, None, None, Some(hit.reason),
+                                t, target, bar.ts, None,
+                            );
+                            schedule[target].push(p);
                         } else {
                             // Tidak ada bar berikutnya: fallback isi di close bar ini.
                             let base = if hit.fill_price.is_finite() && hit.fill_price > 0.0 { hit.fill_price } else { bar.close };
@@ -1136,22 +1773,22 @@ pub fn run_backtest(
                 if delay == 0 {
                     let skip_last = t + 1 >= n && eff_cfg.close_at_end && kind.is_open();
                     if !skip_last {
-                        let bound = if sig.directives.price_bound_checking { Some(bar) } else { None };
-                        let base = price_for_kind(&sig, kind, t, bar.close, bound);
-                        if base.is_finite() && base > 0.0 {
-                            sim.fill_pending(
-                                Pending { kind, hint_pct: pct, hint_amount: amt, stop_reason: None },
-                                base,
-                                bar.ts,
-                                t,
-                                bar.volume,
-                            );
+                        let p = make_pending(
+                            &mut sim, &sig, &oc, kind, pct, amt, None, t, t, bar.ts, None,
+                        );
+                        // delay 0: market fallback di close bar ini.
+                        if let Some(rest) = process_order(&mut sim, p, &sig, &oc, bar, t, false, false) {
+                            active_orders.push(rest);
                         }
+                        ensure_book(&sig, &mut book, sim.open.as_ref());
                     }
                 } else {
                     let target = t + delay;
                     if target < n {
-                        schedule[target].push(Pending { kind, hint_pct: pct, hint_amount: amt, stop_reason: None });
+                        let p = make_pending(
+                            &mut sim, &sig, &oc, kind, pct, amt, None, t, target, bar.ts, None,
+                        );
+                        schedule[target].push(p);
                     }
                 }
             }
@@ -1169,7 +1806,7 @@ pub fn run_backtest(
 
         // Ruin stop: equity <= 0 => paksa keluar (kecuali DisableRuinStop).
         if !sim.is_flat() && !sig.directives.disable_ruin_stop {
-            let eq_now = sim.cash + sim.position_qty * bar.close;
+            let eq_now = sim.equity_at(bar.close);
             if eq_now <= 0.0 {
                 let base = if bar.close.is_finite() && bar.close > 0.0 { bar.close } else { 0.0 };
                 if base > 0.0 {
@@ -1190,7 +1827,7 @@ pub fn run_backtest(
 
         // D. Tandai ekuitas pada close bar t.
         let unsettled: f64 = sim.unsettled_cash.iter().map(|(_,a)| *a).sum();
-        let equity = sim.cash + unsettled + sim.position_qty * bar.close;
+        let equity = sim.equity_at(bar.close) + unsettled;
         equity_curve.push(EquityPoint {
             ts: bar.ts,
             equity: finite(equity),
@@ -1250,7 +1887,7 @@ pub fn run_backtest(
     let monthly_returns = compute_monthly(&equity_curve, eff_cfg.initial_cash);
     let yearly_returns = compute_yearly(&equity_curve, eff_cfg.initial_cash);
 
-    let metrics = metrics::compute_metrics(
+    let mut metrics = metrics::compute_metrics(
         &equity_curve,
         &sim.trades,
         &eff_cfg,
@@ -1258,6 +1895,16 @@ pub fn run_backtest(
         sim.total_commission,
         sim.total_slippage,
     );
+    metrics.interest_earned = finite(sim.interest_earned);
+    metrics.interest_charged = finite(sim.interest_charged);
+    let split_metrics = Some(metrics::compute_split_metrics(
+        &equity_curve,
+        &sim.trades,
+        &eff_cfg,
+        bench_hash.as_ref().map(|_| benchmark).flatten(),
+        sim.total_commission,
+        sim.total_slippage,
+    ));
 
     // Overlays dari formula (NaN -> None).
     let overlays: Vec<OverlaySeries> = sig
@@ -1296,6 +1943,7 @@ pub fn run_backtest(
         config: eff_cfg.clone(),
         benchmark_symbol: bench_symbol,
         benchmark_hash: bench_hash,
+        warnings: run_state.warnings.clone(),
     };
     manifest.id = manifest.compute_id();
 
@@ -1309,6 +1957,11 @@ pub fn run_backtest(
         overlays,
         symbol_stats: Vec::new(),
         max_traded_hits: sim.max_traded_hits,
+        interest_earned: finite(sim.interest_earned),
+        interest_charged: finite(sim.interest_charged),
+        split_metrics,
+        orders: sim.orders,
+        custom_metrics: std::collections::BTreeMap::new(),
     })
 }
 
@@ -2258,5 +2911,260 @@ Sell = 0;
         assert_eq!(r2.trades.len(), 1);
         // with ruin disabled, should exit by end_of_data (not ruin)
         assert_eq!(r2.trades[0].exit_reason, "end_of_data");
+    }
+
+    #[test]
+    fn futures_pnl_uses_point_value_and_tick() {
+        let bars = ohlc_bars(&[
+            (10.0, 10.0, 10.0, 10.0),
+            (100.0, 101.0, 99.0, 100.0),
+            (102.0, 103.0, 101.0, 102.0),
+            (102.0, 103.0, 101.0, 102.0),
+        ]);
+        let code = r#"
+SetOption("FuturesMode", 1);
+SetOption("PointValue", 100);
+SetOption("TickSize", 0.5);
+SetOption("AccountMargin", 10);
+Buy = BarIndex() == 0;
+Sell = BarIndex() == 1;
+"#;
+        let cfg = BacktestConfig {
+            initial_cash: 1_000_000.0,
+            commission: CommissionModel::None,
+            sizing: SizingModel::FixedShares { shares: 1.0 },
+            close_at_end: true,
+            benchmark: None,
+            ..Default::default()
+        };
+        let res = run_f(code, &bars, &cfg);
+        assert_eq!(res.trades.len(), 1);
+        let tr = &res.trades[0];
+        assert_eq!(tr.entry_price, 100.0);
+        assert_eq!(tr.exit_price, 102.0);
+        // (102-100) * 1 kontrak * 100 = 200
+        assert!((tr.pnl - 200.0).abs() < 1e-6, "pnl={}", tr.pnl);
+        assert!((res.equity_curve.last().unwrap().equity - 1_000_200.0).abs() < 1e-6);
+    }
+
+    #[test]
+    fn interest_earned_one_year() {
+        let bars = bars_from_closes(&vec![100.0; 252]);
+        let code = r#"
+SetOption("InterestRate", 10);
+Buy = 0;
+Sell = 0;
+"#;
+        let cfg = BacktestConfig {
+            initial_cash: 100_000_000.0,
+            commission: CommissionModel::None,
+            close_at_end: true,
+            benchmark: None,
+            ..Default::default()
+        };
+        let res = run_f(code, &bars, &cfg);
+        // 252 bar * (100.000.000 * 10% / 252) = 10.000.000
+        assert!((res.metrics.interest_earned - 10_000_000.0).abs() < 1e-2, "earned={}", res.metrics.interest_earned);
+        assert!((res.equity_curve.last().unwrap().equity - 110_000_000.0).abs() < 1e-2);
+    }
+
+    #[test]
+    fn interest_charged_on_margin_loan() {
+        let bars = bars_from_closes(&vec![100.0; 20]);
+        let code = r#"
+SetOption("FuturesMode", 1);
+SetOption("AccountMargin", 10);
+SetOption("InterestRate", 10);
+Buy = BarIndex() == 0;
+Sell = 0;
+"#;
+        let cfg = BacktestConfig {
+            initial_cash: 1_000_000.0,
+            commission: CommissionModel::None,
+            sizing: SizingModel::FixedShares { shares: 100_000.0 },
+            close_at_end: true,
+            benchmark: None,
+            ..Default::default()
+        };
+        let res = run_f(code, &bars, &cfg);
+        assert_eq!(res.trades.len(), 1);
+        assert!(res.metrics.interest_charged > 0.0, "charged={}", res.metrics.interest_charged);
+        assert!(res.interest_charged > 0.0);
+    }
+
+    #[test]
+    fn account_margin_100_does_not_change_regular_stock() {
+        let bars = bars_from_closes(&[100.0, 105.0, 110.0, 115.0]);
+        let code_a = "Buy = BarIndex() == 0; Sell = 0;";
+        let code_b = "SetOption(\"AccountMargin\", 100); Buy = BarIndex() == 0; Sell = 0;";
+        let cfg = no_cost_cfg();
+        let a = run_f(code_a, &bars, &cfg);
+        let b = run_f(code_b, &bars, &cfg);
+        assert_eq!(a.trades.len(), b.trades.len());
+        assert!((a.equity_curve.last().unwrap().equity - b.equity_curve.last().unwrap().equity).abs() < 1e-9);
+    }
+
+    #[test]
+    fn min_shares_and_min_pos_value_reject_small_entry() {
+        let bars = bars_from_closes(&[100.0, 100.0, 100.0]);
+        let cfg = BacktestConfig {
+            initial_cash: 1_000_000.0,
+            commission: CommissionModel::None,
+            sizing: SizingModel::FixedShares { shares: 100.0 },
+            close_at_end: true,
+            benchmark: None,
+            ..Default::default()
+        };
+        let r1 = run_f("SetOption(\"MinShares\", 1000); Buy = BarIndex() == 0; Sell = 0;", &bars, &cfg);
+        assert_eq!(r1.trades.len(), 0);
+        let r2 = run_f("SetOption(\"MinPosValue\", 1000000000); Buy = BarIndex() == 0; Sell = 0;", &bars, &cfg);
+        assert_eq!(r2.trades.len(), 0);
+    }
+
+    #[test]
+    fn commission_mode_selects_model() {
+        let bars = bars_from_closes(&[100.0, 100.0, 100.0]);
+        let cfg = BacktestConfig {
+            initial_cash: 1_000_000.0,
+            commission: CommissionModel::Fixed { per_trade: 999.0 },
+            sizing: SizingModel::FixedShares { shares: 100.0 },
+            close_at_end: true,
+            benchmark: None,
+            ..Default::default()
+        };
+        // CommissionMode 1 -> paksa Percent default 0.15%/0.25%: notional 10.000 -> 15 + 25 = 40
+        let res = run_f("SetOption(\"CommissionMode\", 1); Buy = BarIndex() == 0; Sell = 0;", &bars, &cfg);
+        assert_eq!(res.trades.len(), 1);
+        assert!((res.trades[0].commission - 40.0).abs() < 1e-6, "comm={}", res.trades[0].commission);
+    }
+
+    #[test]
+    fn setoption_futures_mode_parsed() {
+        let bars = bars_from_closes(&[100.0, 100.0]);
+        let res = run_f("SetOption(\"FuturesMode\", 1); Buy = 0; Sell = 0;", &bars, &no_cost_cfg());
+        assert_eq!(res.trades.len(), 0);
+    }
+
+    fn bars_ohlcv(rows: &[(f64, f64, f64, f64, f64)]) -> Vec<Bar> {
+        let base = time::parse_date_ms("2020-01-01").unwrap();
+        rows.iter().enumerate().map(|(i, r)| Bar {
+            ts: base + (i as i64) * 86_400_000,
+            open: r.0, high: r.1, low: r.2, close: r.3, volume: r.4,
+        }).collect()
+    }
+
+    #[test]
+    fn limit_order_fills_at_limit_or_open_price_improvement() {
+        let bars = bars_ohlcv(&[
+            (100.0, 100.0, 100.0, 100.0, 1_000_000.0),
+            (100.0, 105.0, 95.0, 102.0, 1_000_000.0),
+            (102.0, 103.0, 101.0, 102.0, 1_000_000.0),
+        ]);
+        let cfg = BacktestConfig {
+            initial_cash: 1_000_000.0,
+            commission: CommissionModel::None,
+            sizing: SizingModel::FixedShares { shares: 100.0 },
+            close_at_end: true,
+            benchmark: None,
+            ..Default::default()
+        };
+        // Sinyal bar 0, dieksekusi bar 1; limit 98 kena low 95 -> isi di 98.
+        let code = "Buy = BarIndex() == 0; BuyOrderType = 1; BuyLimitPrice = 98; Sell = BarIndex() == 1;";
+        let res = run_f(code, &bars, &cfg);
+        assert_eq!(res.trades.len(), 1);
+        let tr = &res.trades[0];
+        assert!((tr.entry_price - 98.0).abs() < 1e-9, "entry={}", tr.entry_price);
+        assert!((tr.exit_price - 102.0).abs() < 1e-9);
+        assert!((tr.pnl - 400.0).abs() < 1e-6, "pnl={}", tr.pnl);
+        assert_eq!(res.orders.len(), 2);
+        assert_eq!(res.orders[0].order_type, OrderType::Limit);
+        assert_eq!(res.orders[0].state, OrderState::Filled);
+        assert_eq!(res.orders[0].limit_price, Some(98.0));
+    }
+
+    #[test]
+    fn limit_order_not_touched_expires_without_trade() {
+        let bars = bars_ohlcv(&[
+            (100.0, 100.0, 100.0, 100.0, 1_000_000.0),
+            (100.0, 102.0, 99.0, 101.0, 1_000_000.0),
+            (101.0, 102.0, 100.0, 101.0, 1_000_000.0),
+        ]);
+        let cfg = BacktestConfig {
+            initial_cash: 1_000_000.0,
+            commission: CommissionModel::None,
+            sizing: SizingModel::FixedShares { shares: 100.0 },
+            close_at_end: true,
+            benchmark: None,
+            ..Default::default()
+        };
+        let code = "Buy = BarIndex() == 0; BuyOrderType = 1; BuyLimitPrice = 98; Sell = 0;";
+        let res = run_f(code, &bars, &cfg);
+        assert_eq!(res.trades.len(), 0);
+        assert_eq!(res.orders.len(), 1);
+        assert_eq!(res.orders[0].state, OrderState::Expired);
+        assert_eq!(res.orders[0].reason, "not_filled");
+        assert!(res.orders[0].fills.is_empty());
+    }
+
+    #[test]
+    fn partial_fill_gtc_fills_across_bars_and_expires_sell_remainder() {
+        let bars = bars_ohlcv(&[
+            (100.0, 100.0, 100.0, 100.0, 10_000.0),
+            (100.0, 102.0, 99.0, 101.0, 10_000.0), // fill 1000 (10% x 10.000), limit 101, open 100 -> 100
+            (101.0, 103.0, 100.0, 102.0, 10_000.0), // sisa 500, low 100 <= 101, open 101 -> 101
+            (102.0, 104.0, 101.0, 103.0, 100_000.0), // exit market open 102 (cap 10% = 10.000 cukup)
+        ]);
+        let cfg = BacktestConfig {
+            initial_cash: 1_000_000.0,
+            commission: CommissionModel::None,
+            sizing: SizingModel::FixedShares { shares: 1500.0 },
+            close_at_end: true,
+            benchmark: None,
+            ..Default::default()
+        };
+        let code = "SetOption(\"AllowPartialFills\", 1); SetOption(\"MaxVolumePercent\", 10); \
+                    SetOption(\"TimeInForce\", 1); \
+                    Buy = BarIndex() == 0; BuyOrderType = 1; BuyLimitPrice = 101; \
+                    Sell = BarIndex() == 2;";
+        let res = run_f(code, &bars, &cfg);
+        assert_eq!(res.trades.len(), 1);
+        let tr = &res.trades[0];
+        assert!((tr.qty - 1500.0).abs() < 1e-9);
+        let avg = (100.0 * 1000.0 + 101.0 * 500.0) / 1500.0;
+        assert!((tr.entry_price - avg).abs() < 1e-6, "entry={}", tr.entry_price);
+        assert!((tr.exit_price - 102.0).abs() < 1e-9, "exit={}", tr.exit_price);
+        assert!((tr.pnl - (102.0 - avg) * 1500.0).abs() < 1e-3, "pnl={}", tr.pnl);
+        let o = &res.orders[0];
+        assert_eq!(o.state, OrderState::Filled);
+        assert_eq!(o.qty, 1500.0);
+        assert_eq!(o.filled_qty, 1500.0);
+        assert_eq!(o.fills.len(), 2);
+        assert_eq!(o.fills[0].qty, 1000.0);
+        assert_eq!(o.fills[1].qty, 500.0);
+    }
+
+    #[test]
+    fn gtc_order_expires_after_max_pending_bars() {
+        let bars = bars_ohlcv(&[
+            (100.0, 100.0, 100.0, 100.0, 10_000.0),
+            (100.0, 102.0, 99.0, 101.0, 10_000.0),
+            (101.0, 102.0, 100.0, 101.0, 10_000.0),
+            (101.0, 102.0, 100.0, 101.0, 10_000.0),
+        ]);
+        let cfg = BacktestConfig {
+            initial_cash: 1_000_000.0,
+            commission: CommissionModel::None,
+            sizing: SizingModel::FixedShares { shares: 100.0 },
+            close_at_end: true,
+            benchmark: None,
+            ..Default::default()
+        };
+        let code = "SetOption(\"TimeInForce\", 1); SetOption(\"MaxPendingBars\", 2); \
+                    Buy = BarIndex() == 0; BuyOrderType = 1; BuyLimitPrice = 50; Sell = 0;";
+        let res = run_f(code, &bars, &cfg);
+        assert_eq!(res.trades.len(), 0);
+        assert_eq!(res.orders.len(), 1);
+        assert_eq!(res.orders[0].state, OrderState::Expired);
+        assert_eq!(res.orders[0].reason, "max_pending_bars");
     }
 }

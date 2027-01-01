@@ -265,7 +265,9 @@ BuyPrice = Open;
     assert!(sig2.directives.stops.is_empty());
 
     // Validasi direktif.
-    assert!(eval_formula("SetOption(\"FuturesMode\", 1); Buy = 1;", &bars).is_err());
+    assert!(eval_formula("SetOption(\"FuturesMode\", 1); Buy = 1;", &bars).is_ok());
+    assert!(eval_formula("SetOption(\"AccountMargin\", 150); Buy = 1;", &bars).is_err());
+    assert!(eval_formula("SetOption(\"CommissionMode\", 5); Buy = 1;", &bars).is_err());
     assert!(eval_formula("ApplyStop(stopTypeLoss, stopModeBars, 5); Buy = 1;", &bars).is_err());
     assert!(eval_formula("ApplyStop(stopTypeLoss, stopModePercent, 150); Buy = 1;", &bars).is_err());
     assert!(eval_formula("SetOption(\"InitialEquity\", 0); Buy = 1;", &bars).is_err());
@@ -339,4 +341,44 @@ ApplyStop(stopTypeTrailing, stopModePoint, 5, 1, 0, 0, 0, 0, 12);
     assert_eq!(sig2.directives.stops[0].activation_floor, None);
     assert!(eval_formula("Buy = 1; ApplyStop(stopTypeTrailing, stopModePoint, 5, 1, 0, 0, 0, 0, 10, 99);", &bars).is_err());
     assert!(eval_formula("Buy = 1; ApplyStop(stopTypeTrailing, stopModePoint, 5, 1, 0, 0, 0, 0, -1);", &bars).is_err());
+}
+
+
+#[test]
+fn optimizer_directives_parsed_and_validated() {
+    let bars = mk_bars(&[10.0, 11.0, 12.0, 13.0, 14.0]);
+    let code = r#"
+function Config() {
+    OptimizerSetEngine("spso");
+    OptimizerSetOption("Runs", 2);
+    OptimizerSetOption("MaxEval", 150);
+    return 1;
+}
+Config();
+fast = Optimize("fast", 2, 1, 5, 1);
+Buy = C > MA(C, fast);
+"#;
+    let sig = eval_formula(code, &bars).unwrap();
+    assert_eq!(sig.directives.optimizer_engine.as_deref(), Some("spso"));
+    assert_eq!(sig.directives.optimizer_options.get("Runs"), Some(&2.0));
+    assert_eq!(sig.directives.optimizer_options.get("MaxEval"), Some(&150.0));
+
+    // argumen salah tipe -> error baris/kolom
+    let e1 = eval_formula("OptimizerSetEngine(123); Buy = 1;", &bars).unwrap_err().to_string();
+    assert!(e1.contains("baris 1"), "{e1}");
+    let e2 = eval_formula("OptimizerSetOption(\"Runs\", \"x\"); Buy = 1;", &bars).unwrap();
+    assert_eq!(e2.directives.optimizer_option_strings.get("Runs").map(|s| s.as_str()), Some("x"));
+    let e3 = eval_formula("OptimizerSetOption(1, 2); Buy = 1;", &bars).unwrap_err().to_string();
+    assert!(e3.contains("string"), "{e3}");
+
+    // direktif di dalam if dan loop
+    let code2 = "if (1) { OptimizerSetEngine(\"cmae\"); } for (i = 0; i < 1; i++) { OptimizerSetOption(\"Runs\", 3); } Buy = 1;";
+    let sig2 = eval_formula(code2, &bars).unwrap();
+    assert_eq!(sig2.directives.optimizer_engine.as_deref(), Some("cmae"));
+    assert_eq!(sig2.directives.optimizer_options.get("Runs"), Some(&3.0));
+
+    // formula tanpa direktif tidak berubah
+    let sig3 = eval_formula("Buy = C > 0;", &bars).unwrap();
+    assert!(sig3.directives.optimizer_engine.is_none());
+    assert!(sig3.directives.optimizer_options.is_empty());
 }
