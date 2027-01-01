@@ -174,7 +174,13 @@
             {#if formulaError}
               <div class="formula-hint" style="color:#f87171;">{formulaError}</div>
             {/if}
-            <div class="formula-hint">Variabel: <code>Close Open High Low Volume</code>, fungsi <code>SMA/EMA/RSI/Cross/Ref/HHV/LLV</code>, assignment <code>Buy/Sell/PositionScore</code>.</div>
+            <div class="formula-hint">Variabel: <code>Close Open High Low Volume</code>, fungsi <code>SMA/EMA/RSI/Cross/Ref/HHV/LLV</code>, assignment <code>Buy/Sell/Short/Cover</code>, skor ranking <code>PositionScore</code>.</div>
+            <div class="formula-hint">
+              <strong>Portofolio / scaling multi-leg:</strong> <code>PositionSize</code> negatif = % ekuitas, positif = nominal IDR.
+              <code>ScaleIn</code> (boolean series) menambah leg searah — ukuran leg memakai PositionSize/sizing dan tidak memakai slot posisi baru;
+              <code>ScaleOut</code> menutup seluruh leg simbol (alasan <code>scale_out</code>). Setiap leg tampil sebagai trade dengan kolom <strong>Leg</strong> dan <strong>Avg Entry</strong> di tab Trade.
+              Template <em>Scaling multi-leg (portofolio)</em> tersedia di daftar Template formula.
+            </div>
           </div>
         {/if}
       </div>

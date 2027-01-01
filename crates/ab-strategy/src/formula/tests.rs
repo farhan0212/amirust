@@ -317,3 +317,26 @@ ScaleOut[3] = 1;
     assert!(sig2.scale_in.is_none());
     assert!(sig2.scale_out.is_none());
 }
+
+#[test]
+fn apply_stop_trailing_activation_floor_parsed() {
+    use crate::{StopKind, StopMode};
+    let bars = mk_bars(&[10.0, 11.0, 12.0, 13.0, 12.0]);
+    let code = r#"
+Buy = BarIndex() == 0;
+Sell = 0;
+ApplyStop(stopTypeTrailing, stopModePoint, 5, 1, 0, 0, 0, 0, 12);
+"#;
+    let sig = eval_formula(code, &bars).unwrap();
+    assert_eq!(sig.directives.stops.len(), 1);
+    let s = &sig.directives.stops[0];
+    assert_eq!(s.kind, StopKind::Trailing);
+    assert_eq!(s.mode, StopMode::Point);
+    assert_eq!(s.activation_floor, Some(12.0));
+
+    // Tanpa argumen ke-9 -> None; melebihi 9 argumen ditolak.
+    let sig2 = eval_formula("Buy = 1; ApplyStop(stopTypeTrailing, stopModePoint, 5);", &bars).unwrap();
+    assert_eq!(sig2.directives.stops[0].activation_floor, None);
+    assert!(eval_formula("Buy = 1; ApplyStop(stopTypeTrailing, stopModePoint, 5, 1, 0, 0, 0, 0, 10, 99);", &bars).is_err());
+    assert!(eval_formula("Buy = 1; ApplyStop(stopTypeTrailing, stopModePoint, 5, 1, 0, 0, 0, 0, -1);", &bars).is_err());
+}

@@ -29,6 +29,7 @@ pub struct StopDirective {
     pub stop_type: f64,
     pub mode: f64,
     pub amount: Vec<f64>,
+    pub activation_floor: Option<f64>,
 }
 
 #[derive(Clone, Debug, Default)]
@@ -839,6 +840,7 @@ impl<'a> Vm<'a> {
                     kind,
                     mode,
                     amount: sd.amount.clone(),
+                    activation_floor: sd.activation_floor,
                 });
             }
             sig.directives = dirs;

@@ -363,12 +363,14 @@ impl Default for SizingModel {
 /// `Raw`, `Raw2`, dan `Raw2Multi` boleh diperlakukan sama dengan `RawMulti`
 /// (dicatat di README).
 #[derive(Clone, Copy, Debug, Serialize, Deserialize, PartialEq, Eq)]
-#[serde(rename_all = "lowercase")]
+#[serde(rename_all = "snake_case")]
 pub enum BacktestMode {
     Regular,
     Raw,
+    #[serde(alias = "rawmulti")]
     RawMulti,
     Raw2,
+    #[serde(alias = "raw2multi")]
     Raw2Multi,
     Rotational,
 }
@@ -560,6 +562,20 @@ mod tests {
     #[test]
     fn backtest_mode_default_is_regular() {
         assert_eq!(BacktestMode::default(), BacktestMode::Regular);
+    }
+
+    #[test]
+    fn backtest_mode_serde_accepts_ui_and_legacy_names() {
+        let ui: BacktestMode = serde_json::from_str("\"raw_multi\"").unwrap();
+        assert_eq!(ui, BacktestMode::RawMulti);
+        let legacy: BacktestMode = serde_json::from_str("\"rawmulti\"").unwrap();
+        assert_eq!(legacy, BacktestMode::RawMulti);
+        let ui2: BacktestMode = serde_json::from_str("\"raw2_multi\"").unwrap();
+        assert_eq!(ui2, BacktestMode::Raw2Multi);
+        let legacy2: BacktestMode = serde_json::from_str("\"raw2multi\"").unwrap();
+        assert_eq!(legacy2, BacktestMode::Raw2Multi);
+        assert_eq!(serde_json::to_string(&BacktestMode::RawMulti).unwrap(), "\"raw_multi\"");
+        assert_eq!(serde_json::to_string(&BacktestMode::Rotational).unwrap(), "\"rotational\"");
     }
 
     #[test]

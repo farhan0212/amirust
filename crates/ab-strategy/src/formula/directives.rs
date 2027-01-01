@@ -142,16 +142,31 @@ pub fn handle_directive(
             Ok(Some(Value::Scalar(1.0)))
         }
         "APPLYSTOP" => {
-            if !(3..=6).contains(&args.len()) {
+            if !(3..=9).contains(&args.len()) {
                 return Err(err(
                     line,
                     col,
                     format!(
-                        "ApplyStop butuh 3..6 argumen: (stopType, stopMode, amount[, exitAtStop, volatile, Function]), diberikan {}",
+                        "ApplyStop butuh 3..9 argumen: (stopType, stopMode, amount[, exitAtStop, volatile, Function, validFrom, validTo, activationFloor]), diberikan {}",
                         args.len()
                     ),
                 ));
             }
+            // Argumen ke-9: ActivationFloor (opsional). Argumen 4..8 masih diterima
+            // untuk kompatibilitas formula AmiBroker dan belum dipakai engine.
+            let activation_floor = if args.len() >= 9 {
+                let f = scalar_arg(vm, &args[8], "activationFloor", "ApplyStop")?;
+                if !f.is_finite() || f < 0.0 {
+                    return Err(err(
+                        args[8].line,
+                        args[8].col,
+                        format!("ApplyStop: activationFloor harus >= 0 dan hingga (ditemukan {f})"),
+                    ));
+                }
+                if f == 0.0 { None } else { Some(f) }
+            } else {
+                None
+            };
             let stop_type = scalar_arg(vm, &args[0], "stopType", "ApplyStop")?;
             let st = stop_type.round();
             if (st - stop_type).abs() > 1e-9 || !(0.0..=3.0).contains(&st) {
@@ -203,6 +218,7 @@ pub fn handle_directive(
                     stop_type: 3.0,
                     mode: 3.0,
                     amount: (*amount).clone(),
+                    activation_floor,
                 });
                 return Ok(Some(Value::Scalar(1.0)));
             }
@@ -238,6 +254,7 @@ pub fn handle_directive(
                 stop_type: st,
                 mode: mr,
                 amount: (*amount).clone(),
+                activation_floor,
             });
             Ok(Some(Value::Scalar(1.0)))
         }

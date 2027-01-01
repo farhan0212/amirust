@@ -12,15 +12,15 @@
     "semantic_hash": ""
   },
   "apps/web/src/App.svelte": {
-    "mtime": 1798788515.9079094,
-    "seen": 1798789333.4138398,
-    "ast_hash": "c1ce834c2ea590f937e5d050e292205a",
+    "mtime": 1798792854.5215385,
+    "seen": 1798793125.656055,
+    "ast_hash": "05bc355ef7e87f5ac6f598c89fc0b2da",
     "semantic_hash": ""
   },
   "apps/web/src/app.css": {
-    "mtime": 1798777638.8299887,
-    "seen": 1798782280.4909532,
-    "ast_hash": "b5503bab897b6df9df49a0ea9d3c4fc4",
+    "mtime": 1798791834.1629286,
+    "seen": 1798793125.6560588,
+    "ast_hash": "8ac15af28a09a9592bd9622f2a4f1a83",
     "semantic_hash": ""
   },
   "apps/web/src/components/CandleChart.svelte": {
@@ -42,9 +42,9 @@
     "semantic_hash": ""
   },
   "apps/web/src/components/ResultsPanel.svelte": {
-    "mtime": 1798785339.9061677,
-    "seen": 1798785395.3793218,
-    "ast_hash": "13cd9b9d0815fbfe258edc62bd6ab020",
+    "mtime": 1798792846.9398649,
+    "seen": 1798793125.6560733,
+    "ast_hash": "c04ca29cb20be44954115daecee4f24f",
     "semantic_hash": ""
   },
   "apps/web/src/components/RobustnessPanel.svelte": {
@@ -66,9 +66,9 @@
     "semantic_hash": ""
   },
   "apps/web/src/lib/types.ts": {
-    "mtime": 1798789299.1061275,
-    "seen": 1798789333.4138563,
-    "ast_hash": "0aa2e71bbf0f2bd76069194f0973d812",
+    "mtime": 1798792832.9344718,
+    "seen": 1798793125.6560893,
+    "ast_hash": "3009f954f3b4328862a70a026fc59877",
     "semantic_hash": ""
   },
   "apps/web/src/main.ts": {
@@ -96,9 +96,9 @@
     "semantic_hash": ""
   },
   "crates/ab-cli/src/main.rs": {
-    "mtime": 1798785260.8946297,
-    "seen": 1798785395.3793337,
-    "ast_hash": "09186ff078eccc7e16a23119dd437011",
+    "mtime": 1798789880.7840402,
+    "seen": 1798793125.6561198,
+    "ast_hash": "308df55cbcfc0bb54613dc5b23b6965d",
     "semantic_hash": ""
   },
   "crates/ab-core/Cargo.toml": {
@@ -108,9 +108,9 @@
     "semantic_hash": ""
   },
   "crates/ab-core/src/lib.rs": {
-    "mtime": 1798788961.0401804,
-    "seen": 1798789333.413867,
-    "ast_hash": "809bb53d39788c9cd4ad3df3a911e7cb",
+    "mtime": 1798792778.8178668,
+    "seen": 1798793125.6561255,
+    "ast_hash": "3136e3b77fc5c3965485f699fcf2e504",
     "semantic_hash": ""
   },
   "crates/ab-data/Cargo.toml": {
@@ -150,9 +150,9 @@
     "semantic_hash": ""
   },
   "crates/ab-engine/src/lib.rs": {
-    "mtime": 1798789143.5604954,
-    "seen": 1798789333.4138772,
-    "ast_hash": "c96201a7415ec8efbee48c80715c0d60",
+    "mtime": 1798792788.7324219,
+    "seen": 1798793125.6561463,
+    "ast_hash": "6a11f814bc623fb58e4f1b7e87c2d927",
     "semantic_hash": ""
   },
   "crates/ab-engine/src/metrics.rs": {
@@ -192,9 +192,9 @@
     "semantic_hash": ""
   },
   "crates/ab-report/src/lib.rs": {
-    "mtime": 1798777638.8319888,
-    "seen": 1798782280.4909813,
-    "ast_hash": "7efa6170762f6a89dcefe961fb1909c7",
+    "mtime": 1798792827.7066998,
+    "seen": 1798793125.6561737,
+    "ast_hash": "c86641d678415b06fcc669778dce4172",
     "semantic_hash": ""
   },
   "crates/ab-server/Cargo.toml": {
@@ -204,9 +204,9 @@
     "semantic_hash": ""
   },
   "crates/ab-server/src/main.rs": {
-    "mtime": 1798788440.2128503,
-    "seen": 1798789333.4138937,
-    "ast_hash": "681cc0fae7ea10bbffe5e617df299fc9",
+    "mtime": 1798792884.8672457,
+    "seen": 1798793125.6561797,
+    "ast_hash": "8ea1744e120db2659ac89949645a5c43",
     "semantic_hash": ""
   },
   "crates/ab-strategy/Cargo.toml": {
@@ -5736,9 +5736,9 @@
     "semantic_hash": ""
   },
   "README.md": {
-    "mtime": 1798789265.8834152,
-    "seen": 1798789333.4152923,
-    "ast_hash": "eb4fdd43605872574d45b4e01fad50cc",
+    "mtime": 1798793101.6425748,
+    "seen": 1798793125.6585894,
+    "ast_hash": "88f65583f8e272c52e742a49182b629e",
     "semantic_hash": ""
   },
   "apps/web/index.html": {
@@ -5748,15 +5748,51 @@
     "semantic_hash": ""
   },
   "crates/ab-engine/src/portfolio.rs": {
-    "mtime": 1798789143.5604954,
-    "seen": 1798789333.4138808,
-    "ast_hash": "ca10b4089b933e03ea1e204a47aafc9f",
+    "mtime": 1798792798.6519797,
+    "seen": 1798793125.6561525,
+    "ast_hash": "26cfce089ffa77ff4e9bbc8a046fd8a9",
     "semantic_hash": ""
   },
   "crates/ab-engine/tests/portfolio.rs": {
-    "mtime": 1798789199.737145,
-    "seen": 1798789333.413883,
-    "ast_hash": "9dd399b9ae3e9c0418fde688e2f1d90b",
+    "mtime": 1798792830.3745835,
+    "seen": 1798793125.6561553,
+    "ast_hash": "60a9a4520e7004c0c146089e1d199c1d",
+    "semantic_hash": ""
+  },
+  "apps/web/src/lib/router.ts": {
+    "mtime": 1798791482.9188514,
+    "seen": 1798793125.656086,
+    "ast_hash": "ba576fcc022d4bc288eee75434677720",
+    "semantic_hash": ""
+  },
+  "apps/web/src/modules/BacktestModule.svelte": {
+    "mtime": 1798792854.5215385,
+    "seen": 1798793125.6560957,
+    "ast_hash": "e8a6c83ebc43cee001f8b282db6fff2d",
+    "semantic_hash": ""
+  },
+  "apps/web/src/modules/ChartModule.svelte": {
+    "mtime": 1798791583.5285535,
+    "seen": 1798793125.656099,
+    "ast_hash": "5cdf403cd90fe27343b26ae1a8e8a229",
+    "semantic_hash": ""
+  },
+  "apps/web/src/modules/HistoryModule.svelte": {
+    "mtime": 1798791706.905374,
+    "seen": 1798793125.6561024,
+    "ast_hash": "1ae4bdebfc4605fa69f23c9bb6944e1d",
+    "semantic_hash": ""
+  },
+  "apps/web/src/modules/ResultsModule.svelte": {
+    "mtime": 1798791693.0444891,
+    "seen": 1798793125.6561055,
+    "ast_hash": "bc4088e51cf22c5252f219a8fbdb8789",
+    "semantic_hash": ""
+  },
+  "apps/web/src/modules/WatchlistModule.svelte": {
+    "mtime": 1798791562.449617,
+    "seen": 1798793125.6561077,
+    "ast_hash": "a873a5c4c3f509833b3e7712ef7002e9",
     "semantic_hash": ""
   },
   "apps/web/package-lock.json": {

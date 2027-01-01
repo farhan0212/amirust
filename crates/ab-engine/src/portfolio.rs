@@ -20,9 +20,10 @@ use ab_core::{time, Bar, BarSeries, ExecutionTiming, Instrument, PortfolioConfig
 use ab_strategy::{SignalSet, SymbolCandidate};
 use std::collections::HashMap;
 use super::{
-    EngineError, EquityPoint, BacktestResult, OverlaySeries, Trade,
+    EngineError, EquityPoint, BacktestResult, OverlaySeries, SymbolStat, Trade,
     PendingKind, OpenPos, finite, decide, hint_at, delay_index, price_for_kind,
     evaluate_stops, compute_monthly, compute_yearly,
+    RatchetBook, advance_ratchet,
 };
 
 // ---------------------------------------------------------------------------
@@ -45,6 +46,8 @@ struct SymState {
     sig: SignalSet,
     pend: Vec<SymPending>,
     pos: Option<OpenPos>,
+    /// State ratchet per posisi (bertahan saat scale-in/out, reset saat flat).
+    book: Option<RatchetBook>,
     delays: [usize; 4],
 }
 
@@ -261,10 +264,18 @@ impl PortSim {
         let Some(legs) = self.positions.remove(symbol) else {
             return;
         };
-        for op in legs {
-            if op.qty == 0.0 {
-                continue;
-            }
+        let active_legs: Vec<OpenPos> = legs.into_iter().filter(|op| op.qty != 0.0).collect();
+        let leg_count = active_legs.len();
+        if leg_count == 0 {
+            return;
+        }
+        let total_qty: f64 = active_legs.iter().map(|op| op.qty).sum();
+        let avg_entry_price = if total_qty > 0.0 {
+            active_legs.iter().map(|op| op.entry_price * op.qty).sum::<f64>() / total_qty
+        } else {
+            0.0
+        };
+        for (li, op) in active_legs.into_iter().enumerate() {
             let close_side = match op.side {
                 Side::Buy => Side::Sell,
                 Side::Sell => Side::Buy,
@@ -304,6 +315,9 @@ impl PortSim {
                 bars_held: bar_idx.saturating_sub(op.entry_index),
                 exit_reason: reason.into(),
                 symbol: Some(symbol.to_string()),
+                leg_index: Some(li + 1),
+                leg_count: Some(leg_count),
+                avg_entry_price: Some(finite(avg_entry_price)),
             });
             self.total_commission += fee;
             self.total_slippage += slip_cost;
@@ -350,6 +364,16 @@ impl PortSim {
 
 fn sync_pos(sim: &PortSim, st: &mut SymState) {
     st.pos = sim.aggregate(&st.symbol);
+    match &st.pos {
+        None => st.book = None,
+        Some(op) => {
+            // Hanya buat state baru saat posisi baru dibuka; scale-in mempertahankan
+            // level ratchet yang sudah ada.
+            if st.book.is_none() {
+                st.book = Some(RatchetBook::new(&st.sig, op.side, op.entry_price, op.entry_index));
+            }
+        }
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -538,6 +562,73 @@ fn execute_entry(
 }
 
 // ---------------------------------------------------------------------------
+// Statistik per simbol (trade-level)
+// ---------------------------------------------------------------------------
+
+fn compute_symbol_stats(states: &[SymState], trades: &[Trade]) -> Vec<SymbolStat> {
+    let mut out = Vec::with_capacity(states.len());
+    for st in states {
+        let ts: Vec<&Trade> = trades
+            .iter()
+            .filter(|t| t.symbol.as_deref() == Some(st.symbol.as_str()))
+            .collect();
+        let n = ts.len();
+        let wins: Vec<f64> = ts.iter().filter(|t| t.pnl > 0.0).map(|t| t.pnl).collect();
+        let losses: Vec<f64> = ts.iter().filter(|t| t.pnl < 0.0).map(|t| t.pnl).collect();
+        let gross_profit: f64 = wins.iter().sum();
+        let gross_loss: f64 = losses.iter().sum::<f64>().abs();
+        let net_pnl: f64 = ts.iter().map(|t| t.pnl).sum();
+        let commission: f64 = ts.iter().map(|t| t.commission).sum();
+        let slippage: f64 = ts.iter().map(|t| t.slippage).sum();
+        let mean = |xs: &[f64]| -> Option<f64> {
+            if xs.is_empty() {
+                None
+            } else {
+                let v = xs.iter().sum::<f64>() / xs.len() as f64;
+                if v.is_finite() { Some(v) } else { None }
+            }
+        };
+        let mut largest_win: Option<f64> = None;
+        let mut largest_loss: Option<f64> = None;
+        for t in &ts {
+            largest_win = Some(largest_win.map_or(t.pnl, |x: f64| x.max(t.pnl)));
+            largest_loss = Some(largest_loss.map_or(t.pnl, |x: f64| x.min(t.pnl)));
+        }
+        let avg_holding_bars = if n > 0 {
+            ts.iter().map(|t| t.bars_held as f64).sum::<f64>() / n as f64
+        } else {
+            0.0
+        };
+        out.push(SymbolStat {
+            symbol: st.symbol.clone(),
+            bars: st.bars.len(),
+            start_ts: st.bars.first().map(|b| b.ts).unwrap_or(0),
+            end_ts: st.bars.last().map(|b| b.ts).unwrap_or(0),
+            trades: n,
+            wins: wins.len(),
+            win_rate: if n > 0 { wins.len() as f64 / n as f64 } else { 0.0 },
+            net_pnl: finite(net_pnl),
+            profit_factor: if gross_loss > 1e-12 {
+                Some(gross_profit / gross_loss)
+            } else {
+                None
+            },
+            commission: finite(commission),
+            slippage: finite(slippage),
+            gross_profit: finite(gross_profit),
+            gross_loss: finite(gross_loss),
+            expectancy: if n > 0 { finite(net_pnl / n as f64) } else { 0.0 },
+            avg_win: mean(&wins),
+            avg_loss: mean(&losses),
+            largest_win,
+            largest_loss,
+            avg_holding_bars: finite(avg_holding_bars),
+        });
+    }
+    out
+}
+
+// ---------------------------------------------------------------------------
 // Public API
 // ---------------------------------------------------------------------------
 
@@ -597,6 +688,7 @@ pub fn run_backtest_portfolio(
             sig: c.signal,
             pend: Vec::new(),
             pos: None,
+            book: None,
             delays,
         });
     }
@@ -667,7 +759,7 @@ pub fn run_backtest_portfolio(
             // 2) Stop / N-bar pada bar e (hanya bila posisi terbuka).
             if states[si].pos.is_some() {
                 if let Some(op) = states[si].pos.clone() {
-                    if let Some((base, reason)) = evaluate_stops(&states[si].sig, &op, &states[si].bars, e) {
+                    if let Some((base, reason)) = evaluate_stops(&states[si].sig, &op, states[si].book.as_ref(), &states[si].bars, e) {
                         sim.close_position(&states[si].symbol, base, states[si].bars[e].ts, e, reason);
                         sync_pos(&sim, &mut states[si]);
                     }
@@ -880,6 +972,16 @@ pub fn run_backtest_portfolio(
             execute_entry(&mut sim, &mut states, cand, t, price_at_open, allow_pyramiding);
         }
 
+        // Majukan ratchet semua posisi dengan data bar t (berlaku mulai bar berikutnya).
+        for st in states.iter_mut() {
+            let Some(e) = find_index(&st.bars, t) else { continue };
+            if st.pos.is_some() {
+                if let Some(b) = st.book.as_mut() {
+                    advance_ratchet(&st.sig, b, &st.bars, e);
+                }
+            }
+        }
+
         // Titik ekuitas setelah bar t.
         let eq = current_equity(&sim, &states, t);
         let pos_total: f64 = sim
@@ -1015,6 +1117,7 @@ pub fn run_backtest_portfolio(
         benchmark_hash: bench_hash,
     };
     manifest.id = manifest.compute_id();
+    let symbol_stats = compute_symbol_stats(&states, &sim.trades);
 
     Ok(BacktestResult {
         manifest,
@@ -1024,5 +1127,6 @@ pub fn run_backtest_portfolio(
         monthly_returns,
         yearly_returns,
         overlays,
+        symbol_stats,
     })
 }

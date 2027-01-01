@@ -2,11 +2,11 @@
 //! Mode pengembangan: `cargo run -p ab-server` lalu frontend Vite mem-proxy `/api` ke sini.
 
 use ab_core::{
-    time, BacktestConfig, BacktestMode, BarSeries, Instrument, PortfolioConfig, StrategySelection,
+    time, BacktestConfig, BarSeries, Instrument, PortfolioConfig, StrategySelection,
 };
 use ab_data::{default_data_dir, fetch_yahoo, parse_csv, DataError, Store, SymbolInfo, SymbolMeta};
 use ab_engine::portfolio::run_backtest_portfolio;
-use ab_engine::{run_backtest, BacktestResult, Trade};
+use ab_engine::{run_backtest, BacktestResult};
 use ab_indicators as ta;
 use ab_optimize::{
     grid_search, monte_carlo, walk_forward, MonteCarloConfig, MonteCarloMethod, Objective,
@@ -348,6 +348,17 @@ SetTradeDelays(1, 1, 1, 1);
 BuyPrice = Open;
 SellPrice = Open;
 PositionSize = -100;"#
+            },
+            {
+                "name": "Scaling multi-leg (portofolio)",
+                "code": r#"fast = MA(C, 5);
+slow = MA(C, 20);
+mid = MA(C, 10);
+Buy = Cross(fast, slow);
+Sell = Cross(slow, fast);
+ScaleIn = Cross(C, mid) AND BarsSince(Buy) > 3;
+ScaleOut = Cross(mid, C);
+PositionSize = -30;"#
             }
         ]
     }))
@@ -421,65 +432,10 @@ struct PortfolioBacktestReq {
 }
 
 #[derive(serde::Serialize)]
-struct PortfolioSymbolStat {
-    symbol: String,
-    bars: usize,
-    start_ts: i64,
-    end_ts: i64,
-    trades: usize,
-    wins: usize,
-    win_rate: f64,
-    net_pnl: f64,
-    profit_factor: Option<f64>,
-    commission: f64,
-}
-
-#[derive(serde::Serialize)]
 struct PortfolioBacktestResponse {
     #[serde(flatten)]
     result: BacktestResult,
-    symbol_stats: Vec<PortfolioSymbolStat>,
     skipped_symbols: Vec<String>,
-}
-
-fn compute_symbol_stats(
-    symbols: &[String],
-    series: &[BarSeries],
-    trades: &[Trade],
-) -> Vec<PortfolioSymbolStat> {
-    let mut out = Vec::new();
-    for (i, sym) in symbols.iter().enumerate() {
-        let ts: Vec<&Trade> = trades
-            .iter()
-            .filter(|t| t.symbol.as_deref() == Some(sym.as_str()))
-            .collect();
-        let n = ts.len();
-        let wins = ts.iter().filter(|t| t.pnl > 0.0).count();
-        let gross_profit: f64 = ts.iter().filter(|t| t.pnl > 0.0).map(|t| t.pnl).sum();
-        let gross_loss: f64 = ts.iter().filter(|t| t.pnl < 0.0).map(|t| -t.pnl).sum();
-        let net_pnl: f64 = ts.iter().map(|t| t.pnl).sum();
-        let commission: f64 = ts.iter().map(|t| t.commission).sum();
-        let bars = series.get(i).map(|s| s.bars.len()).unwrap_or(0);
-        let start_ts = series.get(i).and_then(|s| s.bars.first()).map(|b| b.ts).unwrap_or(0);
-        let end_ts = series.get(i).and_then(|s| s.bars.last()).map(|b| b.ts).unwrap_or(0);
-        out.push(PortfolioSymbolStat {
-            symbol: sym.clone(),
-            bars,
-            start_ts,
-            end_ts,
-            trades: n,
-            wins,
-            win_rate: if n > 0 { wins as f64 / n as f64 } else { 0.0 },
-            net_pnl,
-            profit_factor: if gross_loss > 0.0 {
-                Some(gross_profit / gross_loss)
-            } else {
-                None
-            },
-            commission,
-        });
-    }
-    out
 }
 
 fn run_portfolio_request(
@@ -554,10 +510,8 @@ fn run_portfolio_request(
     )
     .map_err(|e| ApiError::bad(e.to_string()))?;
     store.save_run(&res).map_err(ApiError::from)?;
-    let symbol_stats = compute_symbol_stats(&valid, &series_list, &res.trades);
     Ok(PortfolioBacktestResponse {
         result: res,
-        symbol_stats,
         skipped_symbols: skipped,
     })
 }
@@ -822,7 +776,7 @@ async fn main() {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use ab_core::{Bar, CommissionModel, SizingModel, SlippageModel};
+    use ab_core::{BacktestMode, Bar, CommissionModel, SizingModel, SlippageModel};
 
     fn bar(day: i64, close: f64) -> Bar {
         let ts = time::parse_date_ms("2020-01-01").unwrap() + day * 86_400_000;
@@ -847,7 +801,7 @@ mod tests {
         store
     }
 
-    fn seed(store: &Store, sym: &str, closes: &[f64]) {
+    fn seed_with_meta(store: &Store, sym: &str, closes: &[f64], adjusted: bool, source: &str) {
         let bars = closes
             .iter()
             .enumerate()
@@ -856,12 +810,16 @@ mod tests {
         let series = BarSeries {
             symbol: sym.into(),
             timeframe: "1D".into(),
-            adjusted: false,
+            adjusted,
             bars,
         };
         store
-            .save_series(&Instrument::idx(sym), &series, "test", 1)
+            .save_series(&Instrument::idx(sym), &series, source, 1)
             .unwrap();
+    }
+
+    fn seed(store: &Store, sym: &str, closes: &[f64]) {
+        seed_with_meta(store, sym, closes, false, "test");
     }
 
     fn req(symbols: &[&str], portfolio: PortfolioConfig) -> PortfolioBacktestReq {
@@ -903,17 +861,17 @@ mod tests {
         )
         .unwrap();
         assert_eq!(r.skipped_symbols.len(), 0);
-        assert_eq!(r.symbol_stats.len(), 3);
+        assert_eq!(r.result.symbol_stats.len(), 3);
         // ties skor 1.0 -> urutan universe: A dan B yang entry, C tidak.
-        let a = r.symbol_stats.iter().find(|s| s.symbol == "SYM_A").unwrap();
-        let b = r.symbol_stats.iter().find(|s| s.symbol == "SYM_B").unwrap();
-        let c = r.symbol_stats.iter().find(|s| s.symbol == "SYM_C").unwrap();
+        let a = r.result.symbol_stats.iter().find(|s| s.symbol == "SYM_A").unwrap();
+        let b = r.result.symbol_stats.iter().find(|s| s.symbol == "SYM_B").unwrap();
+        let c = r.result.symbol_stats.iter().find(|s| s.symbol == "SYM_C").unwrap();
         assert_eq!(a.trades, 1);
         assert_eq!(b.trades, 1);
         assert_eq!(c.trades, 0);
         assert_eq!(r.result.trades.len(), 2);
         assert!(r.result.trades.iter().all(|t| t.symbol.is_some()));
-        let net: f64 = r.symbol_stats.iter().map(|s| s.net_pnl).sum();
+        let net: f64 = r.result.symbol_stats.iter().map(|s| s.net_pnl).sum();
         let trades_pnl: f64 = r.result.trades.iter().map(|t| t.pnl).sum();
         assert!((net - trades_pnl).abs() < 1e-6);
         // A beli 100 @110 (open bar1), tutup 100 @120 (open bar terakhir) = +1000
@@ -940,7 +898,7 @@ mod tests {
         )
         .unwrap();
         assert_eq!(r.skipped_symbols, vec!["TIDAK_ADA".to_string()]);
-        assert_eq!(r.symbol_stats.len(), 2);
+        assert_eq!(r.result.symbol_stats.len(), 2);
 
         let r = run_portfolio_request(
             &store,
@@ -974,6 +932,43 @@ mod tests {
             .err()
             .unwrap();
         assert!(err.message.contains("minimal 2 simbol"), "{}", err.message);
+        let _ = std::fs::remove_dir_all(&store.dir);
+    }
+
+    #[test]
+    fn portfolio_endpoint_hits_benchmark_and_persists_manifest_and_symbol_stats() {
+        let store = temp_store("bench");
+        seed_with_meta(&store, "SYM_A", &[100.0, 110.0, 105.0, 120.0], true, "yahoo:SYM_A.JK");
+        seed_with_meta(&store, "SYM_B", &[200.0, 190.0, 210.0, 205.0], true, "yahoo:SYM_B.JK");
+        seed_with_meta(&store, "IHSG", &[100.0, 120.0, 140.0, 170.0], true, "yahoo:^JKSE");
+        let mut rq = req(
+            &["SYM_A", "SYM_B"],
+            PortfolioConfig {
+                max_open_positions: 2,
+                ..Default::default()
+            },
+        );
+        rq.config.benchmark = Some("IHSG".into());
+        let r = run_portfolio_request(&store, &rq).unwrap();
+
+        // Benchmark 100 -> 170 = 70%.
+        let br = r.result.metrics.benchmark_return.expect("benchmark_return harus terisi");
+        assert!((br - 0.7).abs() < 1e-9, "benchmark_return={br}");
+        assert!(r.result.metrics.beta.is_some());
+        assert!(r.result.equity_curve.iter().any(|p| p.benchmark.is_some()));
+        // Manifest memakai meta simbol (bukan hardcode).
+        assert!(r.result.manifest.adjusted);
+        assert_eq!(r.result.manifest.data_source.as_deref(), Some("yahoo:SYM_A.JK"));
+        assert_eq!(r.result.manifest.benchmark_symbol.as_deref(), Some("IHSG"));
+        assert!(r.result.manifest.benchmark_hash.is_some());
+        // symbol_stats tersimpan bersama run (dibaca lagi lewat /api/runs/:id).
+        assert_eq!(r.result.symbol_stats.len(), 2);
+        let saved = store.load_run(&r.result.manifest.id).unwrap();
+        assert_eq!(saved.symbol_stats.len(), 2);
+        let a = saved.symbol_stats.iter().find(|s| s.symbol == "SYM_A").unwrap();
+        assert_eq!(a.trades, 1);
+        assert!((a.expectancy - a.net_pnl).abs() < 1e-9);
+        assert!(a.gross_profit > 0.0);
         let _ = std::fs::remove_dir_all(&store.dir);
     }
 }

@@ -380,19 +380,40 @@ fn trades_table(result: &BacktestResult) -> String {
     if result.trades.is_empty() {
         return "<p class=\"muted-note\">Tidak ada trade pada periode ini.</p>".into();
     }
-    let mut html = String::from(
-        "<table class=\"trades\"><thead><tr><th>#</th><th>Sisi</th><th>Entry</th><th>Exit</th><th class=\"num\">Qty</th><th class=\"num\">Harga Entry</th><th class=\"num\">Harga Exit</th><th class=\"num\">PnL</th><th class=\"num\">PnL %</th><th class=\"num\">Komisi</th><th class=\"num\">Bar</th><th>Alasan Exit</th></tr></thead><tbody>",
+    let has_symbol = result.trades.iter().any(|t| t.symbol.is_some());
+    let mut html = String::from("<table class=\"trades\"><thead><tr><th>#</th>");
+    if has_symbol {
+        html.push_str("<th>Simbol</th><th>Leg</th>");
+    }
+    html.push_str(
+        "<th>Sisi</th><th>Entry</th><th>Exit</th><th class=\"num\">Qty</th><th class=\"num\">Harga Entry</th><th class=\"num\">Harga Entry Avg</th><th class=\"num\">Harga Exit</th><th class=\"num\">PnL</th><th class=\"num\">PnL %</th><th class=\"num\">Komisi</th><th class=\"num\">Bar</th><th>Alasan Exit</th></tr></thead><tbody>",
     );
     for t in &result.trades {
+        html.push_str(&format!("<tr><td>{}</td>", t.id));
+        if has_symbol {
+            let leg = match (t.leg_index, t.leg_count) {
+                (Some(i), Some(n)) if n > 1 => format!("{i}/{n}"),
+                _ => "—".to_string(),
+            };
+            html.push_str(&format!(
+                "<td>{}</td><td>{}</td>",
+                esc(t.symbol.as_deref().unwrap_or("—")),
+                esc(&leg)
+            ));
+        }
+        let avg_entry = match t.avg_entry_price {
+            Some(v) if v.is_finite() => fmt_num(v, 0),
+            _ => "—".to_string(),
+        };
         html.push_str(&format!(
-            "<tr><td>{}</td><td><span class=\"badge {}\">{}</span></td><td>{}</td><td>{}</td><td class=\"num\">{}</td><td class=\"num\">{}</td><td class=\"num\">{}</td><td class=\"num {}\">{}</td><td class=\"num {}\">{}</td><td class=\"num\">{}</td><td class=\"num\">{}</td><td>{}</td></tr>",
-            t.id,
+            "<td><span class=\"badge {}\">{}</span></td><td>{}</td><td>{}</td><td class=\"num\">{}</td><td class=\"num\">{}</td><td class=\"num\">{}</td><td class=\"num\">{}</td><td class=\"num {}\">{}</td><td class=\"num {}\">{}</td><td class=\"num\">{}</td><td class=\"num\">{}</td><td>{}</td></tr>",
             if t.side == "long" { "long" } else { "short" },
             esc(&t.side.to_uppercase()),
             esc(&time::format_date(t.entry_ts)),
             esc(&time::format_date(t.exit_ts)),
             esc(&fmt_num(t.qty, 0)),
             esc(&fmt_num(t.entry_price, 0)),
+            esc(&avg_entry),
             esc(&fmt_num(t.exit_price, 0)),
             tone_class(t.pnl),
             esc(&fmt_idr(t.pnl)),
@@ -401,6 +422,36 @@ fn trades_table(result: &BacktestResult) -> String {
             esc(&fmt_idr(t.commission)),
             t.bars_held,
             esc(&t.exit_reason),
+        ));
+    }
+    html.push_str("</tbody></table>");
+    html
+}
+
+fn symbol_stats_table(result: &BacktestResult) -> String {
+    if result.symbol_stats.is_empty() {
+        return String::new();
+    }
+    let mut html = String::from(
+        "<table class=\"trades\"><thead><tr><th>Simbol</th><th class=\"num\">Bar</th><th class=\"num\">Trade</th><th class=\"num\">Menang</th><th class=\"num\">Win Rate</th><th class=\"num\">Net PnL</th><th class=\"num\">Profit Factor</th><th class=\"num\">Expectancy</th><th class=\"num\">Avg Win</th><th class=\"num\">Avg Loss</th><th class=\"num\">Avg Holding</th><th class=\"num\">Komisi</th></tr></thead><tbody>",
+    );
+    for s in &result.symbol_stats {
+        html.push_str(&format!(
+            "<tr><td><strong>{}</strong></td><td class=\"num\">{}</td><td class=\"num\">{}</td><td class=\"num\">{}</td><td class=\"num\">{}</td><td class=\"num {}\">{}</td><td class=\"num\">{}</td><td class=\"num {}\">{}</td><td class=\"num pos\">{}</td><td class=\"num neg\">{}</td><td class=\"num\">{}</td><td class=\"num\">{}</td></tr>",
+            esc(&s.symbol),
+            s.bars,
+            s.trades,
+            s.wins,
+            esc(&fmt_pct_plain(s.win_rate, 2)),
+            tone_class(s.net_pnl),
+            esc(&fmt_idr(s.net_pnl)),
+            esc(&fmt_opt_num(s.profit_factor, 2)),
+            tone_class(s.expectancy),
+            esc(&fmt_idr(s.expectancy)),
+            esc(&fmt_idr(s.avg_win.unwrap_or(0.0))),
+            esc(&fmt_idr(s.avg_loss.unwrap_or(0.0))),
+            esc(&fmt_num(s.avg_holding_bars, 0)),
+            esc(&fmt_idr(s.commission)),
         ));
     }
     html.push_str("</tbody></table>");
@@ -426,6 +477,14 @@ pub fn report_html(result: &BacktestResult) -> String {
     let dd_svg = svg_drawdown(&result.equity_curve, 1000.0, 110.0);
     let monthly = monthly_table(result);
     let trades = trades_table(result);
+    let symbol_section = if result.symbol_stats.is_empty() {
+        String::new()
+    } else {
+        format!(
+            "<h2>Statistik per Simbol</h2>\n<section class=\"card\"><div class=\"table-wrap\">{}</div></section>\n\n",
+            symbol_stats_table(result)
+        )
+    };
 
     let mut yearly_rows = String::new();
     for yr in &result.yearly_returns {
@@ -510,6 +569,7 @@ footer {{ margin-top: 28px; font-size: 11px; color: #64748b; text-align: center;
   <div class="kpi-grid">{kpis}</div>
 </section>
 
+{symbol_section}
 <h2>Kurva Ekuitas &amp; Drawdown</h2>
 <section class="card">
   <div class="chart">{equity_svg}</div>
@@ -574,6 +634,7 @@ footer {{ margin-top: 28px; font-size: 11px; color: #64748b; text-align: center;
         engine = esc(&man.engine_version),
         adjusted = if man.adjusted { "Adjusted" } else { "Raw" },
         kpis = kpi_cards(m, result),
+        symbol_section = symbol_section,
         equity_svg = equity_svg,
         dd_svg = dd_svg,
         benchmark = esc(man.benchmark_symbol.as_deref().unwrap_or("—")),
@@ -601,11 +662,15 @@ footer {{ margin-top: 28px; font-size: 11px; color: #64748b; text-align: center;
 /// CSV daftar trade (satu baris per trade, header di baris pertama).
 pub fn trades_csv(result: &BacktestResult) -> String {
     let mut out = String::from(
-        "id,side,qty,entry_date,exit_date,entry_ts,exit_ts,entry_price,exit_price,pnl,pnl_pct,commission,slippage,bars_held,exit_reason\n",
+        "id,side,qty,entry_date,exit_date,entry_ts,exit_ts,entry_price,exit_price,pnl,pnl_pct,commission,slippage,bars_held,exit_reason,symbol,leg\n",
     );
     for t in &result.trades {
+        let leg = match (t.leg_index, t.leg_count) {
+            (Some(i), Some(n)) if n > 1 => format!("{i}/{n}"),
+            _ => String::new(),
+        };
         out.push_str(&format!(
-            "{},{},{},{},{},{},{},{:.6},{:.6},{:.4},{:.8},{:.4},{:.4},{},{}\n",
+            "{},{},{},{},{},{},{},{:.6},{:.6},{:.4},{:.8},{:.4},{:.4},{},{},{},{}\n",
             t.id,
             t.side,
             t.qty,
@@ -621,6 +686,8 @@ pub fn trades_csv(result: &BacktestResult) -> String {
             t.slippage,
             t.bars_held,
             csv_escape(&t.exit_reason),
+            csv_escape(t.symbol.as_deref().unwrap_or("")),
+            leg,
         ));
     }
     out
@@ -737,6 +804,46 @@ mod tests {
         let eq = equity_csv(&res);
         assert!(eq.starts_with("date,ts,equity,drawdown"));
         assert_eq!(eq.lines().count(), res.equity_curve.len() + 1);
+    }
+
+    #[test]
+    fn portfolio_report_includes_symbols_legs_and_symbol_stats() {
+        let mut res = sample_result();
+        if let Some(t) = res.trades.first_mut() {
+            t.symbol = Some("SYM_A".into());
+            t.leg_index = Some(1);
+            t.leg_count = Some(2);
+            t.avg_entry_price = Some(t.entry_price);
+        }
+        let t0 = res.trades[0].clone();
+        res.symbol_stats.push(ab_engine::SymbolStat {
+            symbol: "SYM_A".into(),
+            bars: 8,
+            start_ts: t0.entry_ts,
+            end_ts: t0.exit_ts,
+            trades: 1,
+            wins: if t0.pnl > 0.0 { 1 } else { 0 },
+            win_rate: if t0.pnl > 0.0 { 1.0 } else { 0.0 },
+            net_pnl: t0.pnl,
+            profit_factor: None,
+            commission: t0.commission,
+            slippage: t0.slippage,
+            gross_profit: t0.pnl.max(0.0),
+            gross_loss: (-t0.pnl).max(0.0),
+            expectancy: t0.pnl,
+            avg_win: if t0.pnl > 0.0 { Some(t0.pnl) } else { None },
+            avg_loss: if t0.pnl < 0.0 { Some(t0.pnl) } else { None },
+            largest_win: Some(t0.pnl),
+            largest_loss: Some(t0.pnl),
+            avg_holding_bars: t0.bars_held as f64,
+        });
+        let html = report_html(&res);
+        assert!(html.contains("Statistik per Simbol"));
+        assert!(html.contains("SYM_A"));
+        assert!(html.contains("1/2"));
+        let csv = trades_csv(&res);
+        assert!(csv.contains("SYM_A,1/2"));
+        assert!(csv.lines().next().unwrap().ends_with(",symbol,leg"));
     }
 
     #[test]

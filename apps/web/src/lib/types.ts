@@ -83,6 +83,9 @@ export interface Trade {
   bars_held: number;
   exit_reason: string;
   symbol?: string | null;
+  leg_index?: number | null;
+  leg_count?: number | null;
+  avg_entry_price?: number | null;
 }
 
 export interface OverlaySeries {
@@ -173,7 +176,7 @@ export interface PortfolioConfig {
   max_ranked: number | null;
   separate_long_short_rank: boolean;
   rotational: boolean;
-  backtest_mode: 'regular' | 'raw' | 'rawmulti' | 'raw2' | 'raw2multi' | 'rotational';
+  backtest_mode: 'regular' | 'raw' | 'raw_multi' | 'raw2' | 'raw2_multi' | 'rotational';
   allow_position_shrinking?: boolean;
 }
 
@@ -188,6 +191,15 @@ export interface PortfolioSymbolStat {
   net_pnl: number;
   profit_factor: number | null;
   commission: number;
+  slippage: number;
+  gross_profit: number;
+  gross_loss: number;
+  expectancy: number;
+  avg_win: number | null;
+  avg_loss: number | null;
+  largest_win: number | null;
+  largest_loss: number | null;
+  avg_holding_bars: number;
 }
 
 export interface PortfolioResult extends BacktestResult {

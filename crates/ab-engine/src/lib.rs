@@ -57,6 +57,39 @@ pub struct Trade {
     /// Simbol asal trade (diisi pada backtest portofolio; None = single-symbol).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub symbol: Option<String>,
+    /// Nomor leg (1-based) saat posisi portofolio punya beberapa leg scaling.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub leg_index: Option<usize>,
+    /// Jumlah leg pada posisi yang ditutup bersama trade ini.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub leg_count: Option<usize>,
+    /// Harga entry rata-rata tertimbang qty seluruh leg posisi saat ditutup.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub avg_entry_price: Option<f64>,
+}
+
+/// Statistik agregat per simbol pada backtest portofolio (trade-level).
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct SymbolStat {
+    pub symbol: String,
+    pub bars: usize,
+    pub start_ts: i64,
+    pub end_ts: i64,
+    pub trades: usize,
+    pub wins: usize,
+    pub win_rate: f64,
+    pub net_pnl: f64,
+    pub profit_factor: Option<f64>,
+    pub commission: f64,
+    pub slippage: f64,
+    pub gross_profit: f64,
+    pub gross_loss: f64,
+    pub expectancy: f64,
+    pub avg_win: Option<f64>,
+    pub avg_loss: Option<f64>,
+    pub largest_win: Option<f64>,
+    pub largest_loss: Option<f64>,
+    pub avg_holding_bars: f64,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -87,6 +120,9 @@ pub struct BacktestResult {
     pub monthly_returns: Vec<MonthlyReturn>,
     pub yearly_returns: Vec<YearlyReturn>,
     pub overlays: Vec<OverlaySeries>,
+    /// Statistik per simbol (hanya diisi pada backtest portofolio).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub symbol_stats: Vec<SymbolStat>,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -307,6 +343,9 @@ impl<'a> Sim<'a> {
             bars_held: bar_idx.saturating_sub(op.entry_index),
             exit_reason: reason.into(),
             symbol: None,
+            leg_index: None,
+            leg_count: None,
+            avg_entry_price: None,
         });
         self.total_commission += fee;
         self.total_slippage += slip_cost;
@@ -394,28 +433,162 @@ fn price_for_kind(sig: &SignalSet, kind: PendingKind, t: usize, fallback: f64) -
     }
 }
 
-/// Harga ekstrem sejak entry sampai bar SEBELUM `t` (tanpa look-ahead intraday).
-fn trailing_extreme(op: &OpenPos, bars: &[Bar], t: usize) -> f64 {
-    let mut ext = op.entry_price;
-    for j in op.entry_index..t.min(bars.len()) {
-        match op.side {
+/// State ratchet untuk satu trailing stop (satu slot per `StopSpec`).
+#[derive(Clone, Debug, Default)]
+pub(crate) struct RatchetSlot {
+    /// High tertinggi (long) / low terendah (short) sejak entry.
+    pub(crate) extreme: f64,
+    /// Level stop yang berlaku untuk bar berikutnya (hanya menguat).
+    pub(crate) stop: Option<f64>,
+    /// True setelah ActivationFloor terpenuhi (atau tanpa floor).
+    pub(crate) active: bool,
+}
+
+/// State ratchet per posisi terbuka. Disimpan di luar leg agar bertahan saat
+/// scale-in/scale-out, dan dibuat baru saat posisi dibuka.
+#[derive(Clone, Debug)]
+pub(crate) struct RatchetBook {
+    pub(crate) side: Side,
+    pub(crate) entry: f64,
+    pub(crate) entry_index: usize,
+    /// Sejajar dengan `sig.directives.stops`; hanya slot trailing yang diisi.
+    pub(crate) slots: Vec<RatchetSlot>,
+}
+
+/// Jarak stop terakhir yang sudah diketahui SEBELUM bar `index` (tanpa look-ahead).
+fn prev_amount(spec: &StopSpec, index: usize) -> Option<f64> {
+    for j in (0..index.min(spec.amount.len())).rev() {
+        let d = spec.amount[j];
+        if d.is_finite() && d > 0.0 {
+            return Some(d);
+        }
+    }
+    None
+}
+
+/// Level kandidat trailing dari harga ekstrem dan jarak `d`. `None` bila jarak
+/// tidak valid (NaN/0 = trailing tidak di-update pada bar itu).
+fn trailing_level(spec: &StopSpec, side: Side, extreme: f64, d: f64) -> Option<f64> {
+    if !d.is_finite() || d <= 0.0 {
+        return None;
+    }
+    let raw = match (side, spec.mode) {
+        (Side::Buy, StopMode::Percent) => extreme * (1.0 - d / 100.0),
+        (Side::Sell, StopMode::Percent) => extreme * (1.0 + d / 100.0),
+        (Side::Buy, StopMode::Point) => extreme - d,
+        (Side::Sell, StopMode::Point) => extreme + d,
+        _ => return None,
+    };
+    if raw.is_finite() && raw > 0.0 { Some(raw) } else { None }
+}
+
+impl RatchetBook {
+    pub(crate) fn new(sig: &SignalSet, side: Side, entry: f64, entry_index: usize) -> Self {
+        let slots = sig
+            .directives
+            .stops
+            .iter()
+            .map(|spec| {
+                let mut slot = RatchetSlot { extreme: entry, stop: None, active: false };
+                if spec.kind == StopKind::Trailing {
+                    // Seed stop awal dari jarak yang sudah diketahui sebelum entry.
+                    if let Some(d) = prev_amount(spec, entry_index) {
+                        slot.stop = trailing_level(spec, side, entry, d);
+                    }
+                    let floor = spec.activation_floor.unwrap_or(0.0);
+                    slot.active = !(floor > 0.0);
+                }
+                slot
+            })
+            .collect();
+        RatchetBook { side, entry, entry_index, slots }
+    }
+}
+
+/// Majukan ratchet di akhir bar `t`: high/low bar `t` dan jarak `amount[t]`
+/// dipakai untuk menentukan stop yang berlaku mulai bar `t+1`.
+pub(crate) fn advance_ratchet(sig: &SignalSet, book: &mut RatchetBook, bars: &[Bar], t: usize) {
+    let Some(bar) = bars.get(t) else { return };
+    for (i, spec) in sig.directives.stops.iter().enumerate() {
+        if spec.kind != StopKind::Trailing {
+            continue;
+        }
+        let Some(slot) = book.slots.get_mut(i) else { continue };
+        match book.side {
             Side::Buy => {
-                if bars[j].high.is_finite() {
-                    ext = ext.max(bars[j].high);
+                if bar.high.is_finite() {
+                    slot.extreme = slot.extreme.max(bar.high);
                 }
             }
             Side::Sell => {
-                if bars[j].low.is_finite() {
-                    ext = ext.min(bars[j].low);
+                if bar.low.is_finite() {
+                    slot.extreme = slot.extreme.min(bar.low);
+                }
+            }
+        }
+        let d = spec.amount.get(t).copied();
+        // Belum ada seed (mis. indikator warmup di bar entry) -> seed dari entry.
+        if slot.stop.is_none() {
+            if let Some(d) = d {
+                slot.stop = trailing_level(spec, book.side, book.entry, d);
+            }
+        }
+        // Aktivasi: trailing baru ratchet setelah profit mencapai ActivationFloor.
+        if !slot.active {
+            let floor = spec.activation_floor.unwrap_or(0.0);
+            if floor <= 0.0 {
+                slot.active = true;
+            } else {
+                let favorable = match book.side {
+                    Side::Buy => slot.extreme - book.entry,
+                    Side::Sell => book.entry - slot.extreme,
+                };
+                let need = match spec.mode {
+                    StopMode::Percent => book.entry * floor / 100.0,
+                    StopMode::Point => floor,
+                    StopMode::Bars => f64::INFINITY,
+                };
+                if favorable >= need - 1e-12 {
+                    slot.active = true;
+                }
+            }
+        }
+        if slot.active {
+            if let Some(d) = d {
+                if let Some(cand) = trailing_level(spec, book.side, slot.extreme, d) {
+                    slot.stop = Some(match (slot.stop, book.side) {
+                        (Some(prev), Side::Buy) => prev.max(cand),
+                        (Some(prev), Side::Sell) => prev.min(cand),
+                        (None, _) => cand,
+                    });
                 }
             }
         }
     }
-    ext
 }
 
-/// Level harga stop pada bar `t` (None bila tidak aktif pada bar itu).
-fn stop_level(spec: &StopSpec, side: Side, entry: f64, extreme: f64, t: usize) -> Option<f64> {
+fn ensure_book(
+    sig: &SignalSet,
+    book: &mut Option<RatchetBook>,
+    op: Option<&OpenPos>,
+) {
+    match op {
+        None => *book = None,
+        Some(op) => {
+            let same = book
+                .as_ref()
+                .map(|b| b.side == op.side && b.entry_index == op.entry_index)
+                .unwrap_or(false);
+            if !same {
+                *book = Some(RatchetBook::new(sig, op.side, op.entry_price, op.entry_index));
+            }
+        }
+    }
+}
+
+/// Level harga stop pada bar `t` untuk stop tetap (loss/profit). `None` bila
+/// tidak aktif pada bar itu.
+fn stop_level(spec: &StopSpec, side: Side, entry: f64, _extreme: f64, t: usize) -> Option<f64> {
     let amt = spec.amount.get(t).copied()?;
     if !amt.is_finite() || amt <= 0.0 {
         return None;
@@ -437,21 +610,9 @@ fn stop_level(spec: &StopSpec, side: Side, entry: f64, extreme: f64, t: usize) -
             Side::Buy => entry + amt,
             Side::Sell => entry - amt,
         },
-        (StopKind::Trailing, StopMode::Percent) => match side {
-            Side::Buy => extreme * (1.0 - amt / 100.0),
-            Side::Sell => extreme * (1.0 + amt / 100.0),
-        },
-        (StopKind::Trailing, StopMode::Point) => match side {
-            Side::Buy => extreme - amt,
-            Side::Sell => extreme + amt,
-        },
         _ => return None,
     };
-    if raw.is_finite() && raw > 0.0 {
-        Some(raw)
-    } else {
-        None
-    }
+    if raw.is_finite() && raw > 0.0 { Some(raw) } else { None }
 }
 
 /// Cek apakah harga stop tersentuh pada bar. Gap melewati level -> fill di open;
@@ -501,34 +662,49 @@ fn check_exit(side: Side, protective: bool, level: f64, bar: &Bar) -> Option<f64
 /// Evaluasi semua stop aktif untuk posisi terbuka pada bar `t`.
 /// Urutan prioritas: stop protektif (loss/trailing; pilih level terketat yang
 /// tersentuh) -> target profit -> N-bar stop (exit di close).
-fn evaluate_stops(sig: &SignalSet, op: &OpenPos, bars: &[Bar], t: usize) -> Option<(f64, &'static str)> {
+pub(crate) fn evaluate_stops(
+    sig: &SignalSet,
+    op: &OpenPos,
+    book: Option<&RatchetBook>,
+    bars: &[Bar],
+    t: usize,
+) -> Option<(f64, &'static str)> {
     let bar = bars.get(t)?;
-    let ext = trailing_extreme(op, bars, t);
 
     let mut best: Option<(f64, f64, &'static str)> = None;
-    for spec in &sig.directives.stops {
-        if !matches!(spec.kind, StopKind::Loss | StopKind::Trailing) {
-            continue;
-        }
-        let Some(level) = stop_level(spec, op.side, op.entry_price, ext, t) else {
-            continue;
+    for (i, spec) in sig.directives.stops.iter().enumerate() {
+        let (level, is_trailing) = match spec.kind {
+            StopKind::Loss => {
+                let Some(level) = stop_level(spec, op.side, op.entry_price, op.entry_price, t) else {
+                    continue;
+                };
+                (level, false)
+            }
+            StopKind::Trailing => {
+                // Level diambil dari state ratchet (sudah dihitung dari data t-1).
+                let Some(book) = book.filter(|b| b.side == op.side) else { continue };
+                let Some(level) = book.slots.get(i).and_then(|s| s.stop) else { continue };
+                (level, true)
+            }
+            _ => continue,
         };
         let Some(base) = check_exit(op.side, true, level, bar) else {
             continue;
         };
         let better = match &best {
             None => true,
-            Some((bl, _, _)) => match op.side {
-                Side::Buy => level > *bl,
-                Side::Sell => level < *bl,
-            },
+            Some((bl, _, was_trailing)) => {
+                let cmp = match op.side {
+                    Side::Buy => level.total_cmp(bl),
+                    Side::Sell => bl.total_cmp(&level),
+                };
+                // Level sama: trailing diutamakan bila ratchet yang kena.
+                cmp == std::cmp::Ordering::Greater
+                    || (cmp == std::cmp::Ordering::Equal && is_trailing && *was_trailing != "trailing_stop")
+            }
         };
         if better {
-            let reason = if spec.kind == StopKind::Loss {
-                "stop_loss"
-            } else {
-                "trailing_stop"
-            };
+            let reason = if is_trailing { "trailing_stop" } else { "stop_loss" };
             best = Some((level, base, reason));
         }
     }
@@ -541,7 +717,7 @@ fn evaluate_stops(sig: &SignalSet, op: &OpenPos, bars: &[Bar], t: usize) -> Opti
         if spec.kind != StopKind::Profit {
             continue;
         }
-        let Some(level) = stop_level(spec, op.side, op.entry_price, ext, t) else {
+        let Some(level) = stop_level(spec, op.side, op.entry_price, op.entry_price, t) else {
             continue;
         };
         let Some(base) = check_exit(op.side, false, level, bar) else {
@@ -634,6 +810,7 @@ pub fn run_backtest(
 
     let mut equity_curve: Vec<EquityPoint> = Vec::with_capacity(n);
     let mut schedule: Vec<Vec<Pending>> = (0..n).map(|_| Vec::new()).collect();
+    let mut book: Option<RatchetBook> = None;
 
     for t in 0..n {
         let bar = &bars[t];
@@ -646,13 +823,15 @@ pub fn run_backtest(
                 sim.fill_pending(p, base, bar.ts, t);
             }
         }
+        ensure_book(&sig, &mut book, sim.open.as_ref());
 
         // A2. Cek stop (ApplyStop) secara intraday pada bar ini, termasuk posisi
         //     yang baru dibuka di open bar ini.
         if let Some(op) = sim.open.clone() {
-            if let Some((base, reason)) = evaluate_stops(&sig, &op, bars, t) {
+            if let Some((base, reason)) = evaluate_stops(&sig, &op, book.as_ref(), bars, t) {
                 if base.is_finite() && base > 0.0 {
                     sim.close_position(base, bar.ts, t, reason);
+                    ensure_book(&sig, &mut book, sim.open.as_ref());
                 }
             }
         }
@@ -682,11 +861,19 @@ pub fn run_backtest(
             }
         }
 
+        // B2. Posisi yang baru dibuka di close bar ini mulai punya state ratchet,
+        //     lalu ratchet dimajukan dengan data bar t untuk berlaku bar t+1.
+        ensure_book(&sig, &mut book, sim.open.as_ref());
+        if let Some(b) = book.as_mut() {
+            advance_ratchet(&sig, b, bars, t);
+        }
+
         // C. Force close di bar terakhir (opsional).
         if t + 1 == n && eff_cfg.close_at_end && !sim.is_flat() {
             let base = bar.close;
             if base.is_finite() && base > 0.0 {
                 sim.close_position(base, bar.ts, t, "end_of_data");
+                ensure_book(&sig, &mut book, sim.open.as_ref());
             }
         }
 
@@ -808,6 +995,7 @@ pub fn run_backtest(
         monthly_returns,
         yearly_returns,
         overlays,
+        symbol_stats: Vec::new(),
     })
 }
 
@@ -1085,6 +1273,98 @@ mod tests {
         assert_eq!(res.trades.len(), 1);
         assert_eq!(res.trades[0].exit_price, 85.0);
         assert_eq!(res.trades[0].exit_reason, "stop_loss");
+    }
+
+    #[test]
+    fn trailing_ratchets_when_distance_widens() {
+        let bars = ohlc_bars(&[
+            (10.0, 10.0, 10.0, 10.0),
+            (100.0, 110.0, 99.0, 108.0), // entry; stop naik ke 110-5=105
+            (108.0, 112.0, 106.0, 110.0), // d=30 -> kandidat 82, stop tetap 105
+            (106.0, 107.0, 100.0, 101.0), // low 100 <= 105 -> fill 105
+            (101.0, 102.0, 100.0, 101.0),
+        ]);
+        let code = "d = IIf(BarIndex() == 2, 30, 5); Buy = BarIndex() == 0; Sell = 0; ApplyStop(stopTypeTrailing, stopModePoint, d);";
+        let mut cfg = no_cost_cfg();
+        cfg.close_at_end = false;
+        let res = run_f(code, &bars, &cfg);
+        assert_eq!(res.trades.len(), 1);
+        assert_eq!(res.trades[0].exit_reason, "trailing_stop");
+        assert!((res.trades[0].exit_price - 105.0).abs() < 1e-9, "exit {}", res.trades[0].exit_price);
+        assert_eq!(res.trades[0].exit_ts, bars[3].ts);
+    }
+
+    #[test]
+    fn trailing_uses_previous_bar_distance_no_lookahead() {
+        let bars = ohlc_bars(&[
+            (10.0, 10.0, 10.0, 10.0),
+            (100.0, 110.0, 99.0, 108.0), // entry; stop 110-10=100
+            (108.0, 112.0, 104.0, 111.0), // d=1 di bar ini TIDAK boleh mengetatkan stop bar ini
+            (105.0, 107.0, 100.0, 101.0), // gap di bawah stop 111 -> fill open 105
+            (101.0, 102.0, 100.0, 101.0),
+        ]);
+        let code = "d = IIf(BarIndex() == 2, 1, 10); Buy = BarIndex() == 0; Sell = 0; ApplyStop(stopTypeTrailing, stopModePoint, d);";
+        let mut cfg = no_cost_cfg();
+        cfg.close_at_end = false;
+        let res = run_f(code, &bars, &cfg);
+        assert_eq!(res.trades.len(), 1);
+        assert_eq!(res.trades[0].exit_reason, "trailing_stop");
+        assert_eq!(res.trades[0].exit_ts, bars[3].ts, "tidak boleh exit lebih awal di bar 2");
+        assert!((res.trades[0].exit_price - 105.0).abs() < 1e-9);
+    }
+
+    #[test]
+    fn trailing_short_ratchets_down_only() {
+        let bars = ohlc_bars(&[
+            (10.0, 10.0, 10.0, 10.0),
+            (100.0, 101.0, 90.0, 92.0), // short entry; stop 90+5=95
+            (90.0, 94.0, 85.0, 88.0),   // d=30 -> kandidat 115, stop tetap 95
+            (92.0, 96.0, 80.0, 81.0),   // high 96 >= 95 -> fill 95
+            (81.0, 82.0, 80.0, 81.0),
+        ]);
+        let code = "d = IIf(BarIndex() == 2, 30, 5); Short = BarIndex() == 0; Cover = 0; Buy = 0; Sell = 0; ApplyStop(stopTypeTrailing, stopModePoint, d);";
+        let mut cfg = no_cost_cfg();
+        cfg.close_at_end = false;
+        let res = run_f(code, &bars, &cfg);
+        assert_eq!(res.trades.len(), 1);
+        assert_eq!(res.trades[0].side, "short");
+        assert_eq!(res.trades[0].exit_reason, "trailing_stop");
+        assert!((res.trades[0].exit_price - 95.0).abs() < 1e-9);
+        assert_eq!(res.trades[0].exit_ts, bars[3].ts);
+    }
+
+    #[test]
+    fn trailing_activation_floor_delays_ratchet() {
+        let bars = ohlc_bars(&[
+            (10.0, 10.0, 10.0, 10.0),
+            (100.0, 108.0, 99.0, 107.0), // fav 8 < floor 10 -> stop tetap seed 95
+            (106.0, 115.0, 105.0, 114.0), // fav 15 >= 10 -> aktif, stop 110
+            (108.0, 109.0, 100.0, 101.0), // gap di bawah 110 -> fill 108
+            (101.0, 102.0, 100.0, 101.0),
+        ]);
+        let code = "Buy = BarIndex() == 0; Sell = 0; ApplyStop(stopTypeTrailing, stopModePoint, 5, 0, 0, 0, 0, 0, 10);";
+        let mut cfg = no_cost_cfg();
+        cfg.close_at_end = false;
+        let res = run_f(code, &bars, &cfg);
+        assert_eq!(res.trades.len(), 1);
+        assert_eq!(res.trades[0].exit_reason, "trailing_stop");
+        assert!((res.trades[0].exit_price - 108.0).abs() < 1e-9);
+        assert_eq!(res.trades[0].exit_ts, bars[3].ts);
+    }
+
+    #[test]
+    fn fixed_stop_loss_not_loosened_by_trailing() {
+        let bars = ohlc_bars(&[
+            (10.0, 10.0, 10.0, 10.0),
+            (100.0, 102.0, 99.0, 101.0),
+            (101.0, 102.0, 94.0, 96.0), // low 94: loss 95 kena, trailing 81.6 belum
+            (96.0, 97.0, 95.0, 96.0),
+        ]);
+        let code = "Buy = BarIndex() == 0; Sell = 0; ApplyStop(stopTypeLoss, stopModePercent, 5); ApplyStop(stopTypeTrailing, stopModePercent, 20);";
+        let res = run_f(code, &bars, &no_cost_cfg());
+        assert_eq!(res.trades.len(), 1);
+        assert_eq!(res.trades[0].exit_reason, "stop_loss");
+        assert!((res.trades[0].exit_price - 95.0).abs() < 1e-9);
     }
 
     #[test]

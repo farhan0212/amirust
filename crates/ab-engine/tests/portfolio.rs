@@ -224,6 +224,14 @@ fn portfolio_scaling_acceptance_weighted_pnl() {
     assert_eq!(leg2.qty, 50.0);
     assert_eq!(leg2.entry_price, 120.0);
     assert_eq!(leg2.exit_price, 125.0);
+    // Metadata leg untuk tampilan UI/report: 1/2 dan 2/2, avg entry tertimbang.
+    assert_eq!(leg1.leg_index, Some(1));
+    assert_eq!(leg1.leg_count, Some(2));
+    assert_eq!(leg2.leg_index, Some(2));
+    assert_eq!(leg2.leg_count, Some(2));
+    let avg_expected = (110.0 * 100.0 + 120.0 * 50.0) / 150.0;
+    assert!((leg1.avg_entry_price.unwrap() - avg_expected).abs() < 1e-9);
+    assert!((leg2.avg_entry_price.unwrap() - avg_expected).abs() < 1e-9);
     // PnL: (125-110)*100 + (125-120)*50 = 1500 + 250 = 1750.
     assert!((leg1.pnl - 1500.0).abs() < 1e-9, "pnl leg1={}", leg1.pnl);
     assert!((leg2.pnl - 250.0).abs() < 1e-9, "pnl leg2={}", leg2.pnl);
@@ -608,4 +616,65 @@ fn portfolio_benchmark_and_manifest_meta() {
     assert_eq!(res.manifest.data_source.as_deref(), Some("yahoo"));
     assert_eq!(res.manifest.benchmark_symbol.as_deref(), Some("IHSG"));
     assert!(res.manifest.benchmark_hash.is_some());
+    // Statistik per simbol ikut hasil (3 simbol, termasuk yang tanpa trade).
+    assert_eq!(res.symbol_stats.len(), 3);
+    let c = res.symbol_stats.iter().find(|s| s.symbol == "SYM_C").unwrap();
+    assert_eq!(c.trades, 0);
+    assert_eq!(c.expectancy, 0.0);
+    assert!(c.profit_factor.is_none());
+    let total_net: f64 = res.symbol_stats.iter().map(|s| s.net_pnl).sum();
+    let trades_net: f64 = res.trades.iter().map(|t| t.pnl).sum();
+    assert!((total_net - trades_net).abs() < 1e-6);
+}
+
+#[test]
+fn portfolio_trailing_ratchet_when_distance_widens() {
+    let rows = [
+        (10.0, 10.0, 10.0, 10.0),
+        (100.0, 110.0, 99.0, 108.0),
+        (108.0, 112.0, 106.0, 110.0),
+        (106.0, 107.0, 100.0, 101.0),
+        (101.0, 102.0, 100.0, 101.0),
+    ];
+    let ser = BarSeries {
+        symbol: "SYM_T".into(),
+        timeframe: "1D".into(),
+        adjusted: false,
+        bars: rows
+            .iter()
+            .enumerate()
+            .map(|(i, (o, h, l, c))| Bar { ts: ts(i as i64), open: *o, high: *h, low: *l, close: *c, volume: 1_000.0 })
+            .collect(),
+    };
+    let symbols = vec!["SYM_T".to_string()];
+    let series = vec![ser];
+    let selection = StrategySelection::Formula {
+        code: "d = IIf(BarIndex() == 2, 30, 5); Buy = BarIndex() == 0; Sell = 0; ApplyStop(stopTypeTrailing, stopModePoint, d);".into(),
+        params: Default::default(),
+    };
+    let candidates = generate_symbol_signals(&symbols, &selection, &series).unwrap();
+    let mut cfg = BacktestConfig::default();
+    cfg.initial_cash = 1_000_000.0;
+    cfg.commission = CommissionModel::None;
+    cfg.slippage = SlippageModel::None;
+    cfg.close_at_end = false;
+    cfg.portfolio = Some(PortfolioConfig { max_open_positions: 1, ..Default::default() });
+    let instrument = Instrument {
+        symbol: "SYM".into(),
+        name: None,
+        exchange: "IDX".into(),
+        currency: "IDR".into(),
+        tz: "Asia/Jakarta".into(),
+        lot_size: 1,
+        tick_size: 1.0,
+        use_idx_tick_bands: false,
+    };
+    let res = ab_engine::portfolio::run_backtest_portfolio(
+        candidates, &series, &instrument, &selection, &cfg, None, false, None,
+    )
+    .unwrap();
+    assert_eq!(res.trades.len(), 1);
+    assert_eq!(res.trades[0].exit_reason, "trailing_stop");
+    assert!((res.trades[0].exit_price - 105.0).abs() < 1e-9, "exit {}", res.trades[0].exit_price);
+    assert_eq!(res.trades[0].exit_ts, ts(3));
 }

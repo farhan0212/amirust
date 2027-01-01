@@ -33,6 +33,49 @@
 
   let tradeSymbolFilter = 'ALL';
 
+  type TradeLegMeta = { legLabel: string; avgEntry: number; legCount: number };
+
+  function buildTradeLegMeta(trades: Trade[]): Map<number, TradeLegMeta> {
+    const out = new Map<number, TradeLegMeta>();
+    // Backend baru sudah mengirim leg_index/leg_count/avg_entry_price.
+    // Untuk run lama yang belum punya field itu, kelompokkan per (simbol, sisi, exit_ts).
+    const groups = new Map<string, Trade[]>();
+    for (const t of trades) {
+      if (t.leg_index != null && t.leg_count != null && t.avg_entry_price != null) continue;
+      const key = `${t.symbol ?? ''}|${t.side}|${t.exit_ts}`;
+      const g = groups.get(key);
+      if (g) g.push(t);
+      else groups.set(key, [t]);
+    }
+    const fallback = new Map<number, TradeLegMeta>();
+    for (const g of groups.values()) {
+      const totalQty = g.reduce((s, t) => s + Math.abs(t.qty), 0);
+      const avg = totalQty > 0 ? g.reduce((s, t) => s + t.entry_price * Math.abs(t.qty), 0) / totalQty : g[0].entry_price;
+      const ordered = [...g].sort((a, b) => a.entry_ts - b.entry_ts || a.id - b.id);
+      ordered.forEach((t, i) => {
+        fallback.set(t.id, {
+          legLabel: g.length > 1 ? `${i + 1}/${g.length}` : '—',
+          avgEntry: avg,
+          legCount: g.length,
+        });
+      });
+    }
+    for (const t of trades) {
+      if (t.leg_index != null && t.leg_count != null && t.avg_entry_price != null) {
+        out.set(t.id, {
+          legLabel: t.leg_count > 1 ? `${t.leg_index}/${t.leg_count}` : '—',
+          avgEntry: t.avg_entry_price,
+          legCount: t.leg_count,
+        });
+      } else {
+        const f = fallback.get(t.id);
+        out.set(t.id, f ?? { legLabel: '—', avgEntry: t.entry_price, legCount: 1 });
+      }
+    }
+    return out;
+  }
+
+  $: tradeLegMeta = buildTradeLegMeta(result ? result.trades : []);
   $: m = result?.metrics;
   $: kpis = m ? buildKpis(m) : [];
   $: symbolStats = ((result as any)?.symbol_stats ?? []) as PortfolioSymbolStat[];
@@ -172,6 +215,8 @@
                 <th>Win Rate</th>
                 <th>Net PnL</th>
                 <th>Profit Factor</th>
+                <th>Expectancy</th>
+                <th>Avg Holding</th>
                 <th>Komisi</th>
               </tr>
             </thead>
@@ -183,6 +228,8 @@
                   <td>{fmtPctPlain(s.win_rate)}</td>
                   <td class={toneClass(s.net_pnl)}>{fmtIdr(s.net_pnl)}</td>
                   <td>{fmtNum(s.profit_factor, 2)}</td>
+                  <td class={toneClass(s.expectancy)}>{fmtIdr(s.expectancy ?? 0)}</td>
+                  <td>{fmtNum(s.avg_holding_bars ?? 0, 0)} bar</td>
                   <td class="muted">{fmtIdr(s.commission)}</td>
                 </tr>
               {/each}
@@ -206,6 +253,10 @@
                 <th>Win Rate</th>
                 <th>Net PnL</th>
                 <th>Profit Factor</th>
+                <th>Expectancy</th>
+                <th>Avg Win</th>
+                <th>Avg Loss</th>
+                <th>Avg Holding</th>
                 <th>Komisi</th>
               </tr>
             </thead>
@@ -220,6 +271,10 @@
                   <td>{fmtPctPlain(s.win_rate)}</td>
                   <td class={toneClass(s.net_pnl)}>{fmtIdr(s.net_pnl)}</td>
                   <td>{fmtNum(s.profit_factor, 2)}</td>
+                  <td class={toneClass(s.expectancy)}>{fmtIdr(s.expectancy ?? 0)}</td>
+                  <td>{s.avg_win != null ? fmtIdr(s.avg_win) : '—'}</td>
+                  <td>{s.avg_loss != null ? fmtIdr(s.avg_loss) : '—'}</td>
+                  <td>{fmtNum(s.avg_holding_bars ?? 0, 0)} bar</td>
                   <td class="muted">{fmtIdr(s.commission)}</td>
                 </tr>
               {/each}
@@ -247,12 +302,13 @@
             <thead>
               <tr>
                 <th>#</th>
-                {#if isPortfolio}<th class="left">Simbol</th>{/if}
+                {#if isPortfolio}<th class="left">Simbol</th><th>Leg</th>{/if}
                 <th class="left">Sisi</th>
                 <th class="left">Entry</th>
                 <th class="left">Exit</th>
                 <th>Qty</th>
-                <th>Harga Entry (Avg)</th>
+                <th>Harga Entry</th>
+                {#if isPortfolio}<th>Avg Entry</th>{/if}
                 <th>Harga Exit</th>
                 <th>PnL</th>
                 <th>PnL %</th>
@@ -269,15 +325,20 @@
                   title="Klik untuk fokus ke chart"
                 >
                   <td>{tr.id}</td>
-                  {#if isPortfolio}<td class="left"><span class="sym-code">{tr.symbol ?? '—'}</span></td>{/if}
+                  {#if isPortfolio}
+                    <td class="left"><span class="sym-code">{tr.symbol ?? '—'}</span></td>
+                    <td title="Leg posisi (leg aktif / total leg saat exit)">{tradeLegMeta.get(tr.id)?.legLabel ?? '—'}</td>
+                  {/if}
                   <td class="left">
                     <span class="badge {tr.side === 'long' ? 'green' : 'red'}">{tr.side === 'long' ? 'LONG' : 'SHORT'}</span>
                     {#if tr.exit_reason === 'end_of_data'}<span class="badge amber" style="margin-left:4px;">akhir data</span>{/if}
+                    {#if (tradeLegMeta.get(tr.id)?.legCount ?? 1) > 1}<span class="badge blue" style="margin-left:4px;" title="Posisi multi-leg (ScaleIn/RawMulti)">multi-leg</span>{/if}
                   </td>
                   <td class="left">{formatDateShort(tr.entry_ts)}</td>
                   <td class="left">{formatDateShort(tr.exit_ts)}</td>
                   <td>{fmtNum(tr.qty, 0)}</td>
                   <td>{fmtNum(tr.entry_price, 0)}</td>
+                  {#if isPortfolio}<td title="Rata-rata tertimbang qty semua leg posisi">{fmtNum(tradeLegMeta.get(tr.id)?.avgEntry ?? tr.entry_price, 0)}</td>{/if}
                   <td>{fmtNum(tr.exit_price, 0)}</td>
                   <td class={toneClass(tr.pnl)}>{fmtIdr(tr.pnl)}</td>
                   <td class={toneClass(tr.pnl_pct)}>{fmtPct(tr.pnl_pct)}</td>

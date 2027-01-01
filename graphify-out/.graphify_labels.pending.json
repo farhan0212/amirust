@@ -1,5 +1,5 @@
 {
-  "0": "csv_import.rs",
+  "0": "BarSeries",
   "1": "ab-server/src/main.rs",
   "2": "ab-strategy/src/lib.rs",
   "3": "App.svelte",
@@ -10,7 +10,7 @@
   "8": "ab-report/src/lib.rs",
   "9": "ab-engine/src/lib.rs",
   "10": "RobustnessPanel.svelte",
-  "11": "ab-optimize/src/lib.rs",
+  "11": "Rng",
   "12": "ResultsPanel.svelte",
   "13": "Objective",
   "14": "Value",
@@ -46,5 +46,14 @@
   "44": "TokKind",
   "45": "StrategyError",
   "46": "BacktestResult",
-  "47": "ExprKind"
+  "47": "BacktestModule.svelte",
+  "48": "api.ts",
+  "49": "ChartModule.svelte",
+  "50": "WatchlistModule.svelte",
+  "51": "time",
+  "52": "EquityChart.svelte",
+  "53": "DataError",
+  "54": "scripts",
+  "55": "svelte",
+  "56": "config"
 }

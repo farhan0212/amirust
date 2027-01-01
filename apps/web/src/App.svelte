@@ -99,7 +99,7 @@
   let pfSeparateRank = false;
   let pfRotational = false;
   let pfBacktestMode: 'regular' | 'raw_multi' | 'rotational' = 'regular';
-  let pfAllowPositionShrinking = true;
+  let pfAllowPositionShrinking = false;
 
   // Result & history
   let result: (BacktestResult | PortfolioResult) | null = null;

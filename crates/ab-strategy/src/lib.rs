@@ -69,6 +69,9 @@ pub struct StopSpec {
     pub kind: StopKind,
     pub mode: StopMode,
     pub amount: Vec<f64>,
+    /// Ambang profit (satuan `mode`) sebelum trailing stop mulai ratchet.
+    /// `None`/0 = ratchet aktif sejak bar pertama setelah entry.
+    pub activation_floor: Option<f64>,
 }
 
 /// Direktif backtest yang dikumpulkan dari formula (SetOption/SetTradeDelays/ApplyStop).
