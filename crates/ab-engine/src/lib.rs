@@ -9,6 +9,7 @@ use ab_strategy::{SignalSet, StopKind, StopMode, StopSpec, ENGINE_VERSION};
 use serde::{Deserialize, Serialize};
 
 pub mod metrics;
+pub mod portfolio;
 
 pub const APP_VERSION: &str = env!("CARGO_PKG_VERSION");
 
@@ -20,6 +21,8 @@ pub enum EngineError {
     Strategy(#[from] ab_strategy::StrategyError),
     #[error("modal awal harus > 0")]
     InvalidCapital,
+    #[error("konfigurasi portfolio wajib diset (config.portfolio)")]
+    MissingPortfolioConfig,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -51,6 +54,9 @@ pub struct Trade {
     pub slippage: f64,
     pub bars_held: usize,
     pub exit_reason: String,
+    /// Simbol asal trade (diisi pada backtest portofolio; None = single-symbol).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub symbol: Option<String>,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -124,6 +130,7 @@ struct Sim<'a> {
     trades: Vec<Trade>,
     total_commission: f64,
     total_slippage: f64,
+    allow_position_shrinking: bool,
 }
 
 impl<'a> Sim<'a> {
@@ -188,14 +195,16 @@ impl<'a> Sim<'a> {
         let mut qty = (budget / fill_price / lot).floor() * lot;
         // Untuk order beli: pastikan total biaya (harga + komisi) <= kas.
         // Asumsi side beli; untuk short pembukaan, kas bertambah sehingga longgar.
-        let mut guard = 0;
-        while qty > 0.0 && guard < 1_000_000 {
-            let fee = self.commission(Side::Buy, fill_price, qty);
-            if fill_price * qty + fee <= self.cash + 1e-6 {
-                break;
+        if self.allow_position_shrinking {
+            let mut guard = 0;
+            while qty > 0.0 && guard < 1_000_000 {
+                let fee = self.commission(Side::Buy, fill_price, qty);
+                if fill_price * qty + fee <= self.cash + 1e-6 {
+                    break;
+                }
+                qty -= lot;
+                guard += 1;
             }
-            qty -= lot;
-            guard += 1;
         }
         qty.max(0.0)
     }
@@ -297,6 +306,7 @@ impl<'a> Sim<'a> {
             slippage: finite(op.entry_slippage + slip_cost),
             bars_held: bar_idx.saturating_sub(op.entry_index),
             exit_reason: reason.into(),
+            symbol: None,
         });
         self.total_commission += fee;
         self.total_slippage += slip_cost;
@@ -607,6 +617,9 @@ pub fn run_backtest(
     };
     let price_at_open = matches!(eff_cfg.execution, ab_core::ExecutionTiming::NextOpen);
 
+    // Default lama single-symbol: selalu shrink (kompatibel). SetOption override bila eksplisit.
+    let allow_position_shrinking = sig.directives.allow_position_shrinking.unwrap_or(true);
+
     let mut sim = Sim {
         cfg: &eff_cfg,
         inst: &eff_inst,
@@ -616,6 +629,7 @@ pub fn run_backtest(
         trades: Vec::new(),
         total_commission: 0.0,
         total_slippage: 0.0,
+        allow_position_shrinking,
     };
 
     let mut equity_curve: Vec<EquityPoint> = Vec::with_capacity(n);
@@ -1210,5 +1224,71 @@ mod tests {
         assert_eq!(res2.trades.len(), 1);
         assert_eq!(res2.trades[0].exit_price, 98.0);
         assert_eq!(res2.trades[0].exit_reason, "stop_loss");
+    }
+
+    // ---- T0.3: regresi baseline single-symbol (T0.2) ----
+
+    fn load_bbca_bars() -> Vec<Bar> {
+        let path = concat!(env!("CARGO_MANIFEST_DIR"), "/../../data/BBCA.csv");
+        let text = std::fs::read_to_string(&path)
+            .unwrap_or_else(|e| panic!("baca {}: {e}", path));
+        let mut out = Vec::new();
+        for (i, line) in text.lines().enumerate() {
+            if i == 0 || line.trim().is_empty() {
+                continue;
+            }
+            let f: Vec<&str> = line.split(',').collect();
+            if f.len() < 6 {
+                continue;
+            }
+            out.push(Bar {
+                ts: f[0].parse().unwrap(),
+                open: f[1].parse().unwrap(),
+                high: f[2].parse().unwrap(),
+                low: f[3].parse().unwrap(),
+                close: f[4].parse().unwrap(),
+                volume: f[5].parse().unwrap(),
+            });
+        }
+        out
+    }
+
+    #[test]
+    fn regression_baseline_bbca_sma_cross() {
+        // Baseline (T0.2): 27 trades, final_equity = 111140668.71999572.
+        let bars = load_bbca_bars();
+        assert_eq!(bars.len(), 1686);
+        let instrument = Instrument {
+            symbol: "BBCA".into(),
+            name: None,
+            exchange: "IDX".into(),
+            currency: "IDR".into(),
+            tz: "Asia/Jakarta".into(),
+            lot_size: 100,
+            tick_size: 1.0,
+            use_idx_tick_bands: true,
+        };
+        let strategy = StrategySelection::Builtin {
+            name: "sma_cross".into(),
+            params: serde_json::json!({"fast": 10.0, "slow": 30.0}),
+        };
+        let cfg = BacktestConfig::default();
+        let res = run_backtest(
+            "BBCA",
+            &instrument,
+            &bars,
+            &strategy,
+            &cfg,
+            None,
+            true,
+            None,
+        )
+        .unwrap();
+        assert_eq!(res.trades.len(), 27, "trade count baseline");
+        let fe = res.metrics.final_equity;
+        assert!(
+            (fe - 111140668.71999572).abs() < 1e-3,
+            "final equity baseline: {fe}"
+        );
     }
 }

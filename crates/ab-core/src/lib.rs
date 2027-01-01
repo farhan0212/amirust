@@ -358,6 +358,80 @@ impl Default for SizingModel {
     }
 }
 
+/// Mode backtest untuk jalur portofolio (G1/G2).
+/// Hanya `Regular`, `RawMulti`, dan `Rotational` wajib berfungsi pada fase ini;
+/// `Raw`, `Raw2`, dan `Raw2Multi` boleh diperlakukan sama dengan `RawMulti`
+/// (dicatat di README).
+#[derive(Clone, Copy, Debug, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "lowercase")]
+pub enum BacktestMode {
+    Regular,
+    Raw,
+    RawMulti,
+    Raw2,
+    Raw2Multi,
+    Rotational,
+}
+
+impl Default for BacktestMode {
+    fn default() -> Self {
+        Self::Regular
+    }
+}
+
+/// Konfigurasi portofolio multi-simulasi (G1). Semua field opsional dengan
+/// default yang sama dengan perilaku single-symbol.
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
+pub struct PortfolioConfig {
+    /// Maksimal total posisi yang dapat dipegang sekaligus (default 1).
+    #[serde(default = "default_max_open_positions")]
+    pub max_open_positions: usize,
+    /// Batas posisi long (None = tidak dibatasi).
+    #[serde(default)]
+    pub max_open_long: Option<usize>,
+    /// Batas posisi short (None = tidak dibatasi).
+    #[serde(default)]
+    pub max_open_short: Option<usize>,
+    /// Peringkat terburuk yang masih boleh dipegang (None = semua).
+    #[serde(default)]
+    pub worst_rank_held: Option<usize>,
+    /// Batas jumlah kandidat yang boleh dipilih (None = tidak dibatasi).
+    #[serde(default)]
+    pub max_ranked: Option<usize>,
+    /// Long dan short memakai urutan ranking terpisah (default false).
+    #[serde(default)]
+    pub separate_long_short_rank: bool,
+    /// Mode rotasi: hanya posisi peringkat terbaik yang boleh dipegang.
+    #[serde(default)]
+    pub rotational: bool,
+    /// Mode backtest (default Regular).
+    #[serde(default)]
+    pub backtest_mode: BacktestMode,
+    /// Izinkan pemotongan qty ke kas tersedia saat entry (default false = tolak entry bila kas tidak cukup).
+    #[serde(default)]
+    pub allow_position_shrinking: bool,
+}
+
+fn default_max_open_positions() -> usize {
+    1
+}
+
+impl Default for PortfolioConfig {
+    fn default() -> Self {
+        Self {
+            max_open_positions: 1,
+            max_open_long: None,
+            max_open_short: None,
+            worst_rank_held: None,
+            max_ranked: None,
+            separate_long_short_rank: false,
+            rotational: false,
+            backtest_mode: BacktestMode::default(),
+            allow_position_shrinking: false,
+        }
+    }
+}
+
 /// Konfigurasi backtest lengkap. Default = preset IDX (modal Rp 100 juta, fee IDX).
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
 pub struct BacktestConfig {
@@ -384,6 +458,9 @@ pub struct BacktestConfig {
     pub start: Option<i64>,
     #[serde(default)]
     pub end: Option<i64>,
+    /// Konfigurasi portofolio multi-simulasi (None = jalur single-symbol).
+    #[serde(default)]
+    pub portfolio: Option<PortfolioConfig>,
 }
 
 fn default_cash() -> f64 {
@@ -406,6 +483,7 @@ impl Default for BacktestConfig {
             risk_free_rate: 0.0,
             start: None,
             end: None,
+            portfolio: None,
         }
     }
 }
@@ -470,5 +548,88 @@ impl RunManifest {
             "benchmark_hash": self.benchmark_hash,
         });
         sha256_hex(basis.to_string().as_bytes())
+    }
+}
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    // Test T1.1 (diharapkan): BacktestMode + PortfolioConfig + field portfolio
+    // pada BacktestConfig, dengan default yang membuat config lama tetap jalan.
+
+    #[test]
+    fn backtest_mode_default_is_regular() {
+        assert_eq!(BacktestMode::default(), BacktestMode::Regular);
+    }
+
+    #[test]
+    fn portfolio_config_defaults() {
+        let p = PortfolioConfig::default();
+        assert_eq!(p.max_open_positions, 1);
+        assert_eq!(p.max_open_long, None);
+        assert_eq!(p.max_open_short, None);
+        assert_eq!(p.worst_rank_held, None);
+        assert_eq!(p.max_ranked, None);
+        assert!(!p.separate_long_short_rank);
+        assert!(!p.rotational);
+        assert_eq!(p.backtest_mode, BacktestMode::Regular);
+        assert!(!p.allow_position_shrinking);
+    }
+
+    #[test]
+    fn old_backtest_config_without_portfolio_still_deserializes() {
+        let json = r#"{
+            "initial_cash": 100000000,
+            "commission": {"type": "percent", "buy_pct": 0.15, "sell_pct": 0.25, "min_fee": 0},
+            "slippage": {"type": "none"},
+            "sizing": {"type": "percent_equity", "pct": 100.0},
+            "execution": "next_open",
+            "close_at_end": true,
+            "benchmark": "IHSG",
+            "risk_free_rate": 0.0,
+            "start": null,
+            "end": null
+        }"#;
+        let cfg: BacktestConfig = serde_json::from_str(json).unwrap();
+        assert!(cfg.portfolio.is_none());
+        // round-trip tanpa field portfolio
+        let out = serde_json::to_string(&cfg).unwrap();
+        let cfg2: BacktestConfig = serde_json::from_str(&out).unwrap();
+        assert!(cfg2.portfolio.is_none());
+    }
+
+    #[test]
+    fn portfolio_config_round_trip() {
+        let p = PortfolioConfig {
+            max_open_positions: 2,
+            max_open_long: Some(1),
+            max_open_short: None,
+            worst_rank_held: Some(3),
+            max_ranked: Some(5),
+            separate_long_short_rank: true,
+            rotational: false,
+            backtest_mode: BacktestMode::RawMulti,
+            allow_position_shrinking: true,
+        };
+        let json = serde_json::to_string(&p).unwrap();
+        let p2: PortfolioConfig = serde_json::from_str(&json).unwrap();
+        assert_eq!(p, p2);
+        // Partial (field kosong) juga boleh dibaca: semua default.
+        let p3: PortfolioConfig = serde_json::from_str("{}").unwrap();
+        assert_eq!(p3, PortfolioConfig::default());
+    }
+
+    #[test]
+    fn backtest_config_with_portfolio_round_trip() {
+        let cfg = BacktestConfig {
+            portfolio: Some(PortfolioConfig {
+                max_open_positions: 3,
+                ..Default::default()
+            }),
+            ..Default::default()
+        };
+        let json = serde_json::to_string(&cfg).unwrap();
+        let cfg2: BacktestConfig = serde_json::from_str(&json).unwrap();
+        assert_eq!(cfg2.portfolio.unwrap().max_open_positions, 3);
     }
 }

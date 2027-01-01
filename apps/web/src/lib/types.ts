@@ -82,6 +82,7 @@ export interface Trade {
   slippage: number;
   bars_held: number;
   exit_reason: string;
+  symbol?: string | null;
 }
 
 export interface OverlaySeries {
@@ -162,6 +163,36 @@ export interface BacktestResult {
   monthly_returns: MonthlyReturn[];
   yearly_returns: YearlyReturn[];
   overlays: OverlaySeries[];
+}
+
+export interface PortfolioConfig {
+  max_open_positions: number;
+  max_open_long: number | null;
+  max_open_short: number | null;
+  worst_rank_held: number | null;
+  max_ranked: number | null;
+  separate_long_short_rank: boolean;
+  rotational: boolean;
+  backtest_mode: 'regular' | 'raw' | 'rawmulti' | 'raw2' | 'raw2multi' | 'rotational';
+  allow_position_shrinking?: boolean;
+}
+
+export interface PortfolioSymbolStat {
+  symbol: string;
+  bars: number;
+  start_ts: number;
+  end_ts: number;
+  trades: number;
+  wins: number;
+  win_rate: number;
+  net_pnl: number;
+  profit_factor: number | null;
+  commission: number;
+}
+
+export interface PortfolioResult extends BacktestResult {
+  symbol_stats: PortfolioSymbolStat[];
+  skipped_symbols: string[];
 }
 
 export interface IndicatorLine {

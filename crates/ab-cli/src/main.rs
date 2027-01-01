@@ -1,15 +1,16 @@
 //! CLI headless AmiRust: fetch/impor data IDX, jalankan backtest, optimasi,
 //! walk-forward, Monte Carlo, dan ekspor laporan.
 
-use ab_core::{time, BacktestConfig, BarSeries, CommissionModel, ExecutionTiming, Instrument, SizingModel, SlippageModel, StrategySelection};
+use ab_core::{time, BacktestConfig, BarSeries, CommissionModel, ExecutionTiming, Instrument, PortfolioConfig, SizingModel, SlippageModel, StrategySelection};
 use ab_data::{default_data_dir, fetch_yahoo, parse_csv, Store, SymbolMeta};
+use ab_engine::portfolio::run_backtest_portfolio;
 use ab_engine::run_backtest;
 use ab_optimize::{
     grid_search, monte_carlo, walk_forward, MonteCarloConfig, MonteCarloMethod, Objective,
     ParamRange, WalkForwardConfig,
 };
 use ab_report::{equity_csv, report_html, report_json, trades_csv};
-use ab_strategy::list_strategies;
+use ab_strategy::{generate_symbol_signals, list_strategies};
 use serde_json::json;
 use std::env;
 use std::fs;
@@ -50,6 +51,7 @@ fn main() -> ExitCode {
             })
         }
         Some("backtest") => cmd_backtest(&store, &args[1..]),
+        Some("backtest-universe") => cmd_backtest_universe(&store, &args[1..]),
         Some("optimize") => cmd_optimize(&store, &args[1..]),
         Some("walkforward") => cmd_walkforward(&store, &args[1..]),
         Some("montecarlo") => cmd_montecarlo(&store, &args[1..]),
@@ -93,6 +95,11 @@ Pemakaian:
       --no-close-at-end
       --save                               # simpan ke riwayat run
       --json                               # keluarkan hasil lengkap JSON
+
+  amirust backtest-universe --symbols BBCA,BBRI,BMRI [--max-pos 2] [opsi backtest]
+      atau --universe <file.csv> (satu simbol per baris / kolom pertama)
+      --max-pos N --max-long N --max-short N --max-ranked N --separate-rank
+      mode portofolio Regular; --save/--json/--strategy/--code-file/--params didukung
 
   amirust optimize --symbol <SYMBOL> --strategy <NAMA> --grid <nama>=<awal>:<akhir>:<step>,...
       [opsi backtest di atas] [--objective sharpe|cagr|total_return|sortino|calmar|profit_factor|expectancy]
@@ -488,6 +495,144 @@ fn cmd_backtest(store: &Store, args: &[String]) -> ab_data::DataResult<()> {
         &result.manifest.bars_hash[..12],
         result.manifest.adjusted
     );
+    Ok(())
+}
+
+fn parse_universe(args: &[String]) -> Result<Vec<String>, ab_data::DataError> {
+    let mut raw: Vec<String> = Vec::new();
+    if let Some(list) = flag(args, "--symbols") {
+        raw = list.split(',').map(|s| s.trim().to_string()).collect();
+    } else if let Some(path) = flag(args, "--universe") {
+        let text = fs::read_to_string(&path)
+            .map_err(|e| parse_err(format!("baca {path}: {e}")))?;
+        for (i, line) in text.lines().enumerate() {
+            let first = line.split([',', ';', '\t']).next().unwrap_or("").trim();
+            if first.is_empty() {
+                continue;
+            }
+            let lower = first.to_ascii_lowercase();
+            if i == 0 && (lower == "symbol" || lower == "simbol" || lower == "kode" || lower == "ticker") {
+                continue;
+            }
+            raw.push(first.to_string());
+        }
+    } else {
+        return Err(parse_err("pemakaian: backtest-universe --symbols A,B,C atau --universe file.csv"));
+    }
+    let mut out: Vec<String> = Vec::new();
+    for s in raw {
+        let k = Store::key(&s);
+        if !k.is_empty() && !out.contains(&k) {
+            out.push(k);
+        }
+    }
+    Ok(out)
+}
+
+fn cmd_backtest_universe(store: &Store, args: &[String]) -> ab_data::DataResult<()> {
+    let symbols = parse_universe(args)?;
+    if symbols.len() < 2 {
+        return Err(parse_err("backtest-universe butuh minimal 2 simbol"));
+    }
+    let strategy = parse_strategy(args)?;
+    let (mut cfg, start, end) = parse_config(args);
+    let mut portfolio = PortfolioConfig::default();
+    if let Some(n) = flag(args, "--max-pos").and_then(|s| s.parse::<usize>().ok()) {
+        portfolio.max_open_positions = n;
+    }
+    if let Some(n) = flag(args, "--max-long").and_then(|s| s.parse::<usize>().ok()) {
+        portfolio.max_open_long = Some(n);
+    }
+    if let Some(n) = flag(args, "--max-short").and_then(|s| s.parse::<usize>().ok()) {
+        portfolio.max_open_short = Some(n);
+    }
+    if let Some(n) = flag(args, "--max-ranked").and_then(|s| s.parse::<usize>().ok()) {
+        portfolio.max_ranked = Some(n);
+    }
+    portfolio.separate_long_short_rank = has_flag(args, "--separate-rank");
+    cfg.portfolio = Some(portfolio);
+
+    let mut valid: Vec<String> = Vec::new();
+    let mut skipped: Vec<String> = Vec::new();
+    let mut series_list: Vec<BarSeries> = Vec::new();
+    let mut first_inst: Option<Instrument> = None;
+    let mut data_source: Option<String> = None;
+    let mut all_adjusted = true;
+    let mut any_meta = false;
+    for sym in &symbols {
+        match store.load_series(sym) {
+            Ok((inst, series, meta)) => {
+                let filtered = series.filter_range(start, end);
+                if filtered.bars.is_empty() {
+                    skipped.push(sym.clone());
+                    continue;
+                }
+                if first_inst.is_none() {
+                    first_inst = Some(inst);
+                    data_source = Some(meta.source.clone());
+                }
+                all_adjusted = all_adjusted && meta.adjusted;
+                any_meta = true;
+                valid.push(sym.clone());
+                series_list.push(filtered);
+            }
+            Err(_) => skipped.push(sym.clone()),
+        }
+    }
+    if valid.len() < 2 {
+        return Err(parse_err("kurang dari 2 simbol yang punya data pada periode ini"));
+    }
+    let instrument = first_inst.unwrap();
+    let candidates = generate_symbol_signals(&valid, &strategy, &series_list)
+        .map_err(|e| parse_err(e.to_string()))?;
+    let benchmark = cfg
+        .benchmark
+        .as_ref()
+        .and_then(|b| store.load_series(b).ok())
+        .map(|(_, s, _)| s);
+    let result = run_backtest_portfolio(
+        candidates,
+        &series_list,
+        &instrument,
+        &strategy,
+        &cfg,
+        data_source,
+        any_meta && all_adjusted,
+        benchmark.as_ref(),
+    )
+    .map_err(|e| parse_err(e.to_string()))?;
+    if has_flag(args, "--save") {
+        store.save_run(&result)?;
+    }
+    if has_flag(args, "--json") {
+        println!("{}", serde_json::to_string_pretty(&result).unwrap_or_default());
+        return Ok(());
+    }
+    let m = &result.metrics;
+    println!(
+        "Run {} — portofolio [{}] ({}, {})",
+        &result.manifest.id[..12],
+        valid.join(", "),
+        time::format_date(result.manifest.start_ts),
+        time::format_date(result.manifest.end_ts)
+    );
+    if !skipped.is_empty() {
+        println!("Dilewati     : {}", skipped.join(", "));
+    }
+    println!("Modal awal   : Rp {:.0}", m.initial_equity);
+    println!("Ekuitas akhir: Rp {:.0}", m.final_equity);
+    println!("Total return : {:.2}%   CAGR: {:.2}%", m.total_return * 100.0, m.cagr * 100.0);
+    println!("Max drawdown : {:.2}%", m.max_drawdown * 100.0);
+    println!("Trade        : {}   Win rate: {:.2}%", m.trades, m.win_rate * 100.0);
+    for sym in &valid {
+        let ts: Vec<_> = result
+            .trades
+            .iter()
+            .filter(|t| t.symbol.as_deref() == Some(sym.as_str()))
+            .collect();
+        let pnl: f64 = ts.iter().map(|t| t.pnl).sum();
+        println!("  {:<8} {:>4} trade   PnL Rp {:>14.0}", sym, ts.len(), pnl);
+    }
     Ok(())
 }
 

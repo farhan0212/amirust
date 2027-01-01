@@ -291,3 +291,29 @@ Buy = acc[0] == 15 AND acc[1] == 16 AND acc[2] == 59 AND acc[3] == 20;
     assert!(bools(&sig, "buy").iter().all(|x| *x));
     assert_eq!(sig.series.get("ACC").unwrap(), &vec![15.0, 16.0, 59.0, 20.0]);
 }
+
+#[test]
+fn scale_in_scale_out_variables_become_signal_fields_not_overlays() {
+    let bars = mk_bars(&[10.0, 11.0, 12.0, 13.0, 14.0]);
+    let code = r#"
+Buy = C == 10;
+Sell = C == 14;
+ScaleIn[2] = 1;
+ScaleOut[3] = 1;
+"#;
+    let sig = eval_formula(code, &bars).unwrap();
+    assert_eq!(
+        sig.scale_in.as_ref().unwrap(),
+        &vec![false, false, true, false, false]
+    );
+    assert_eq!(
+        sig.scale_out.as_ref().unwrap(),
+        &vec![false, false, false, true, false]
+    );
+    assert!(!sig.series.contains_key("SCALEIN"));
+    assert!(!sig.series.contains_key("SCALEOUT"));
+    // Tanpa variabel scaling: tetap None (perilaku lama).
+    let sig2 = eval_formula("Buy = C == 10;", &bars).unwrap();
+    assert!(sig2.scale_in.is_none());
+    assert!(sig2.scale_out.is_none());
+}

@@ -1,16 +1,19 @@
 //! Server HTTP/JSON lokal untuk AmiRust: menyajikan API dan (opsional) frontend hasil build.
 //! Mode pengembangan: `cargo run -p ab-server` lalu frontend Vite mem-proxy `/api` ke sini.
 
-use ab_core::{time, BacktestConfig, BarSeries, Instrument, StrategySelection};
+use ab_core::{
+    time, BacktestConfig, BacktestMode, BarSeries, Instrument, PortfolioConfig, StrategySelection,
+};
 use ab_data::{default_data_dir, fetch_yahoo, parse_csv, DataError, Store, SymbolInfo, SymbolMeta};
-use ab_engine::{run_backtest, BacktestResult};
+use ab_engine::portfolio::run_backtest_portfolio;
+use ab_engine::{run_backtest, BacktestResult, Trade};
 use ab_indicators as ta;
 use ab_optimize::{
     grid_search, monte_carlo, walk_forward, MonteCarloConfig, MonteCarloMethod, Objective,
     OptimizeError, ParamRange, WalkForwardConfig,
 };
 use ab_report::{equity_csv, report_html, report_json, trades_csv};
-use ab_strategy::{list_strategies, StrategyError};
+use ab_strategy::{generate_symbol_signals, list_strategies, StrategyError};
 use axum::extract::{Path, Query, State};
 use axum::http::{header, HeaderMap, HeaderValue, StatusCode};
 use axum::response::{IntoResponse, Response};
@@ -27,6 +30,7 @@ struct AppState {
     store: Store,
 }
 
+#[derive(Debug)]
 struct ApiError {
     status: StatusCode,
     message: String,
@@ -403,6 +407,172 @@ async fn backtest(
     Ok(Json(result))
 }
 
+#[derive(Deserialize)]
+struct PortfolioBacktestReq {
+    symbols: Vec<String>,
+    strategy: StrategySelection,
+    #[serde(default)]
+    config: BacktestConfig,
+    portfolio: PortfolioConfig,
+    #[serde(default)]
+    start_date: Option<String>,
+    #[serde(default)]
+    end_date: Option<String>,
+}
+
+#[derive(serde::Serialize)]
+struct PortfolioSymbolStat {
+    symbol: String,
+    bars: usize,
+    start_ts: i64,
+    end_ts: i64,
+    trades: usize,
+    wins: usize,
+    win_rate: f64,
+    net_pnl: f64,
+    profit_factor: Option<f64>,
+    commission: f64,
+}
+
+#[derive(serde::Serialize)]
+struct PortfolioBacktestResponse {
+    #[serde(flatten)]
+    result: BacktestResult,
+    symbol_stats: Vec<PortfolioSymbolStat>,
+    skipped_symbols: Vec<String>,
+}
+
+fn compute_symbol_stats(
+    symbols: &[String],
+    series: &[BarSeries],
+    trades: &[Trade],
+) -> Vec<PortfolioSymbolStat> {
+    let mut out = Vec::new();
+    for (i, sym) in symbols.iter().enumerate() {
+        let ts: Vec<&Trade> = trades
+            .iter()
+            .filter(|t| t.symbol.as_deref() == Some(sym.as_str()))
+            .collect();
+        let n = ts.len();
+        let wins = ts.iter().filter(|t| t.pnl > 0.0).count();
+        let gross_profit: f64 = ts.iter().filter(|t| t.pnl > 0.0).map(|t| t.pnl).sum();
+        let gross_loss: f64 = ts.iter().filter(|t| t.pnl < 0.0).map(|t| -t.pnl).sum();
+        let net_pnl: f64 = ts.iter().map(|t| t.pnl).sum();
+        let commission: f64 = ts.iter().map(|t| t.commission).sum();
+        let bars = series.get(i).map(|s| s.bars.len()).unwrap_or(0);
+        let start_ts = series.get(i).and_then(|s| s.bars.first()).map(|b| b.ts).unwrap_or(0);
+        let end_ts = series.get(i).and_then(|s| s.bars.last()).map(|b| b.ts).unwrap_or(0);
+        out.push(PortfolioSymbolStat {
+            symbol: sym.clone(),
+            bars,
+            start_ts,
+            end_ts,
+            trades: n,
+            wins,
+            win_rate: if n > 0 { wins as f64 / n as f64 } else { 0.0 },
+            net_pnl,
+            profit_factor: if gross_loss > 0.0 {
+                Some(gross_profit / gross_loss)
+            } else {
+                None
+            },
+            commission,
+        });
+    }
+    out
+}
+
+fn run_portfolio_request(
+    store: &Store,
+    req: &PortfolioBacktestReq,
+) -> Result<PortfolioBacktestResponse, ApiError> {
+    let p = &req.portfolio;
+    // Raw/Raw2/Raw2Multi diperlakukan sama dengan RawMulti oleh engine.
+    let _ = p;
+    let mut symbols: Vec<String> = Vec::new();
+    for s in &req.symbols {
+        let k = Store::key(s);
+        if !k.is_empty() && !symbols.contains(&k) {
+            symbols.push(k);
+        }
+    }
+    if symbols.len() < 2 {
+        return Err(ApiError::bad("backtest portofolio butuh minimal 2 simbol"));
+    }
+    let mut cfg = req.config.clone();
+    if let Some(d) = req.start_date.as_deref().and_then(time::parse_date_ms) {
+        cfg.start = Some(d);
+    }
+    if let Some(d) = req.end_date.as_deref().and_then(time::parse_date_ms) {
+        cfg.end = Some(d);
+    }
+    cfg.portfolio = Some(req.portfolio.clone());
+
+    let mut valid: Vec<String> = Vec::new();
+    let mut skipped: Vec<String> = Vec::new();
+    let mut series_list: Vec<BarSeries> = Vec::new();
+    let mut metas: Vec<SymbolMeta> = Vec::new();
+    for sym in &symbols {
+        match store.load_series(sym) {
+            Ok((_inst, series, meta)) => {
+                let filtered = series.filter_range(cfg.start, cfg.end);
+                if filtered.bars.is_empty() {
+                    skipped.push(sym.clone());
+                    continue;
+                }
+                valid.push(sym.clone());
+                series_list.push(filtered);
+                metas.push(meta);
+            }
+            Err(_) => skipped.push(sym.clone()),
+        }
+    }
+    if valid.len() < 2 {
+        return Err(ApiError::bad(
+            "kurang dari 2 simbol yang punya data pada periode ini",
+        ));
+    }
+    let candidates = generate_symbol_signals(&valid, &req.strategy, &series_list)
+        .map_err(ApiError::from)?;
+    let instrument = metas[0].instrument.clone();
+    let data_source = metas.first().map(|m| m.source.clone());
+    let adjusted = !metas.is_empty() && metas.iter().all(|m| m.adjusted);
+    let benchmark = cfg
+        .benchmark
+        .as_ref()
+        .and_then(|b| store.load_series(b).ok())
+        .map(|(_, s, _)| s);
+    let res = run_backtest_portfolio(
+        candidates,
+        &series_list,
+        &instrument,
+        &req.strategy,
+        &cfg,
+        data_source,
+        adjusted,
+        benchmark.as_ref(),
+    )
+    .map_err(|e| ApiError::bad(e.to_string()))?;
+    store.save_run(&res).map_err(ApiError::from)?;
+    let symbol_stats = compute_symbol_stats(&valid, &series_list, &res.trades);
+    Ok(PortfolioBacktestResponse {
+        result: res,
+        symbol_stats,
+        skipped_symbols: skipped,
+    })
+}
+
+async fn backtest_portfolio(
+    State(st): State<AppState>,
+    Json(req): Json<PortfolioBacktestReq>,
+) -> Result<Json<PortfolioBacktestResponse>, ApiError> {
+    let store = st.store.clone();
+    let resp = tokio::task::spawn_blocking(move || run_portfolio_request(&store, &req))
+        .await
+        .map_err(|e| ApiError::internal(format!("task backtest portofolio gagal: {e}")))??;
+    Ok(Json(resp))
+}
+
 async fn list_runs(State(st): State<AppState>) -> Result<Json<Value>, ApiError> {
     let runs = st.store.list_runs()?;
     Ok(Json(json!({ "runs": runs })))
@@ -623,6 +793,7 @@ async fn main() {
         .route("/api/strategies", get(strategies))
         .route("/api/formula/params", post(formula_params_handler))
         .route("/api/backtest", post(backtest))
+        .route("/api/backtest-portfolio", post(backtest_portfolio))
         .route("/api/optimize", post(optimize))
         .route("/api/walkforward", post(walk_forward_handler))
         .route("/api/runs", get(list_runs))
@@ -646,5 +817,163 @@ async fn main() {
     if let Err(e) = axum::serve(listener, app).await {
         eprintln!("Server error: {e}");
         std::process::exit(1);
+    }
+}
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use ab_core::{Bar, CommissionModel, SizingModel, SlippageModel};
+
+    fn bar(day: i64, close: f64) -> Bar {
+        let ts = time::parse_date_ms("2020-01-01").unwrap() + day * 86_400_000;
+        Bar {
+            ts,
+            open: close,
+            high: close + 5.0,
+            low: close - 5.0,
+            close,
+            volume: 1_000.0,
+        }
+    }
+
+    fn temp_store(tag: &str) -> Store {
+        let dir = std::env::temp_dir().join(format!(
+            "amirust-server-test-{tag}-{}-{}",
+            std::process::id(),
+            time::now_ms()
+        ));
+        let store = Store::new(dir);
+        store.ensure().unwrap();
+        store
+    }
+
+    fn seed(store: &Store, sym: &str, closes: &[f64]) {
+        let bars = closes
+            .iter()
+            .enumerate()
+            .map(|(i, &c)| bar(i as i64, c))
+            .collect();
+        let series = BarSeries {
+            symbol: sym.into(),
+            timeframe: "1D".into(),
+            adjusted: false,
+            bars,
+        };
+        store
+            .save_series(&Instrument::idx(sym), &series, "test", 1)
+            .unwrap();
+    }
+
+    fn req(symbols: &[&str], portfolio: PortfolioConfig) -> PortfolioBacktestReq {
+        PortfolioBacktestReq {
+            symbols: symbols.iter().map(|s| s.to_string()).collect(),
+            strategy: StrategySelection::Builtin {
+                name: "buy_hold".into(),
+                params: serde_json::json!({}),
+            },
+            config: BacktestConfig {
+                initial_cash: 1_500_000.0,
+                commission: CommissionModel::None,
+                slippage: SlippageModel::None,
+                sizing: SizingModel::FixedShares { shares: 100.0 },
+                portfolio: None,
+                ..Default::default()
+            },
+            portfolio,
+            start_date: None,
+            end_date: None,
+        }
+    }
+
+    #[test]
+    fn portfolio_endpoint_returns_per_symbol_stats_and_trade_symbols() {
+        let store = temp_store("ok");
+        seed(&store, "SYM_A", &[100.0, 110.0, 105.0, 120.0]);
+        seed(&store, "SYM_B", &[200.0, 190.0, 210.0, 205.0]);
+        seed(&store, "SYM_C", &[50.0, 45.0, 55.0, 40.0]);
+        let r = run_portfolio_request(
+            &store,
+            &req(
+                &["SYM_A", "SYM_B", "SYM_C"],
+                PortfolioConfig {
+                    max_open_positions: 2,
+                    ..Default::default()
+                },
+            ),
+        )
+        .unwrap();
+        assert_eq!(r.skipped_symbols.len(), 0);
+        assert_eq!(r.symbol_stats.len(), 3);
+        // ties skor 1.0 -> urutan universe: A dan B yang entry, C tidak.
+        let a = r.symbol_stats.iter().find(|s| s.symbol == "SYM_A").unwrap();
+        let b = r.symbol_stats.iter().find(|s| s.symbol == "SYM_B").unwrap();
+        let c = r.symbol_stats.iter().find(|s| s.symbol == "SYM_C").unwrap();
+        assert_eq!(a.trades, 1);
+        assert_eq!(b.trades, 1);
+        assert_eq!(c.trades, 0);
+        assert_eq!(r.result.trades.len(), 2);
+        assert!(r.result.trades.iter().all(|t| t.symbol.is_some()));
+        let net: f64 = r.symbol_stats.iter().map(|s| s.net_pnl).sum();
+        let trades_pnl: f64 = r.result.trades.iter().map(|t| t.pnl).sum();
+        assert!((net - trades_pnl).abs() < 1e-6);
+        // A beli 100 @110 (open bar1), tutup 100 @120 (open bar terakhir) = +1000
+        assert!((a.net_pnl - 1000.0).abs() < 1e-6, "net A={}", a.net_pnl);
+        assert_eq!(a.wins, 1);
+        assert!((a.win_rate - 1.0).abs() < 1e-9);
+        let _ = std::fs::remove_dir_all(&store.dir);
+    }
+
+    #[test]
+    fn portfolio_endpoint_skips_missing_symbols_and_accepts_modes() {
+        let store = temp_store("skip");
+        seed(&store, "SYM_A", &[100.0, 110.0, 105.0, 120.0]);
+        seed(&store, "SYM_B", &[200.0, 190.0, 210.0, 205.0]);
+        let r = run_portfolio_request(
+            &store,
+            &req(
+                &["SYM_A", "SYM_B", "TIDAK_ADA"],
+                PortfolioConfig {
+                    max_open_positions: 2,
+                    ..Default::default()
+                },
+            ),
+        )
+        .unwrap();
+        assert_eq!(r.skipped_symbols, vec!["TIDAK_ADA".to_string()]);
+        assert_eq!(r.symbol_stats.len(), 2);
+
+        let r = run_portfolio_request(
+            &store,
+            &req(
+                &["SYM_A", "SYM_B"],
+                PortfolioConfig {
+                    backtest_mode: BacktestMode::Rotational,
+                    rotational: true,
+                    max_open_positions: 2,
+                    ..Default::default()
+                },
+            ),
+        );
+        assert!(r.is_ok(), "Rotational harus diterima: {:?}", r.err().map(|e| e.message));
+
+        let r = run_portfolio_request(
+            &store,
+            &req(
+                &["SYM_A", "SYM_B"],
+                PortfolioConfig {
+                    backtest_mode: BacktestMode::RawMulti,
+                    max_open_positions: 2,
+                    worst_rank_held: Some(2),
+                    ..Default::default()
+                },
+            ),
+        );
+        assert!(r.is_ok(), "RawMulti+worst_rank_held harus diterima: {:?}", r.err().map(|e| e.message));
+
+        let err = run_portfolio_request(&store, &req(&["SYM_A"], PortfolioConfig::default()))
+            .err()
+            .unwrap();
+        assert!(err.message.contains("minimal 2 simbol"), "{}", err.message);
+        let _ = std::fs::remove_dir_all(&store.dir);
     }
 }

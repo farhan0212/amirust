@@ -11,7 +11,7 @@
 //! - Fungsi pengguna: `function Nama(a, b) { ... return expr; }`.
 //! - Indikator & fungsi bawaan (lihat `builtins.rs`), termasuk `Optimize()`/`Param()`.
 //! - Output: `Buy`, `Sell`, `Short`, `Cover`, `PositionSize`; variabel lain
-//!   digambar sebagai overlay.
+//!   (termasuk `PositionScore` untuk skor kandidat) digambar sebagai overlay.
 //!
 //! Semua error menyertakan posisi `baris X, kolom Y`.
 

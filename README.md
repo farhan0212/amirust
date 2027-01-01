@@ -2,14 +2,14 @@
 
 Aplikasi analisis & backtest teknikal untuk saham **IDX (Bursa Efek Indonesia)**, harian, mata uang **IDR**, dengan fokus utama pada **backtest engine yang akurat dan reproducible**. Terinspirasi AmiBroker, dibangun dari nol dengan Rust + GUI web modern (Svelte 5 + Lightweight Charts).
 
-Status: **v0.1.0 — M3 (Backtest Engine + Data + GUI), M4 (Formula AFL-like + Grid Search), dan sebagian M5 (Walk-Forward, Monte Carlo, Ekspor Laporan) berjalan.** Lihat bagian Roadmap untuk yang belum.
+Status: **v0.1.0 — M3 (Backtest Engine + Data + GUI), M4 (Formula AFL-like + Grid Search), sebagian M5 (Walk-Forward, Monte Carlo, Ekspor Laporan), dan backtest portofolio multi-simbol mode Regular + scaling (T1.1–T1.5) berjalan.** Lihat bagian Roadmap untuk yang belum.
 
 ---
 
 ## 1. Fitur yang sudah berjalan
 
 ### Backtest engine (`crates/ab-engine`)
-- Simulasi event-driven per bar harian, single-symbol, dengan sinyal vektor.
+- Simulasi event-driven per bar harian, single-symbol, dengan sinyal vektor (jalur default; loop portofolio multi-simulasi tersedia via `config.portfolio = Some(...)`, lihat konfigurasi di bawah).
 - **Timing eksekusi**: `next_open` (default, anti look-ahead), `next_close`, `same_close` (dilabeli berisiko bias di UI).
 - **Order**: market terbuka/penutupan posisi long & short; force-close di bar terakhir (opsional).
 - **Biaya**: komisi persen per sisi (`buy_pct`, `sell_pct`, `min_fee`), fixed per trade, per-share, none; slippage persen/ticks/bps/none.
@@ -18,6 +18,10 @@ Status: **v0.1.0 — M3 (Backtest Engine + Data + GUI), M4 (Formula AFL-like + G
 - **Metrik**: total return, CAGR, volatilitas, Sharpe, Sortino, Calmar, max drawdown + durasi + tanggal, exposure, turnover, jumlah trade, win rate, profit factor, expectancy, avg win/loss, largest win/loss, avg holding, total komisi, total slippage, realized PnL, benchmark return, alpha, beta, korelasi.
 - **Output**: equity curve + benchmark align, drawdown, daftar trade lengkap, return bulanan & tahunan, overlay sinyal.
 - **Run Manifest** (SHA-256 data bar + config + strategi + versi engine) → reproducible; setiap run tersimpan di `data/runs/<id>.json`.
+- **Konfigurasi portofolio + loop per bar (T1.1–T1.3, `crates/ab-core`, `crates/ab-strategy`, `crates/ab-engine`)**: `BacktestConfig` memakai field opsional `portfolio: Option<PortfolioConfig>` (None = jalur single-symbol, tidak berubah). `PortfolioConfig` berisi `max_open_positions` (default 1), `max_open_long`, `max_open_short`, `worst_rank_held`, `max_ranked`, `separate_long_short_rank`, `rotational`, dan `backtest_mode`. Enum `BacktestMode` (`Regular`, `Raw`, `RawMulti`, `Raw2`, `Raw2Multi`, `Rotational`); hanya `Regular`, `RawMulti`, dan `Rotational` wajib berfungsi, sisanya diperlakukan sama dengan `RawMulti` (belum diimplementasikan). Semua field memakai `#[serde(default)]` sehingga config lama (tanpa `portfolio`) tetap terbaca. Helper di `ab-strategy`: `generate_symbol_signals(symbols, selection, series)` mengevaluasi strategi per simbol (tiap simbol memakai hanya bar simbol itu, tanpa `Foreign`) dan `SignalSet::position_score()` mengembalikan skor kandidat. Loop portofolio (`ab_engine::portfolio::run_backtest_portfolio`) tersedia via `config.portfolio = Some(...)`: per bar pada kalender gabungan (timestamp semua simbol, sorted & dedup), simbol tanpa bar di t tidak diproses; exit yang jatuh tempo diproses dulu (order due, stop/N-bar via `evaluate_stops`, exit signal → target index = sinyal index + delay), lalu entry kandidat diurutkan (score turun, tie-break urutan universe; `separate_long_short_rank` memisah long/short; `max_ranked` membatasi jumlah; slot `max_open_positions`/`max_open_long`/`max_open_short`), dan entry boleh memakai slot yang dibebaskan exit di bar yang sama; entry tidak boleh dieksekusi pada bar yang sama dengan sinyal (delay default 1). Ukuran posisi dari ekuitas portofolio saat itu (hint `PositionSize`/`position_pct`/`position_amount`, else sizing model) dengan cek kas untuk buy. Indeks exit/stop/N-bar dihitung pada seri simbol masing-masing. `Raw`, `Raw2`, `Raw2Multi` diperlakukan seperti `RawMulti` (pyramiding). `Rotational`/`rotational` mengganti posisi terburuk dengan kandidat ber-skor lebih baik (exit+entry di bar yang sama, alasan exit `rotation`); `worst_rank_held` membatasi peringkat global (1=terbaik) kandidat yang boleh masuk/mengganti. Trade portofolio membawa field `symbol` (trade single-symbol lama tetap terbaca tanpa field itu).
+- **Scaling multi-leg (T1.4)**: formula dapat mengisi variabel boolean series `ScaleIn` dan `ScaleOut` (mode portofolio). `ScaleIn` menambah leg posisi searah pada simbol yang sudah punya posisi — ukuran leg memakai `PositionSize`/sizing model, cek kas sama seperti entry, dan **tidak** memakai slot `max_open_positions` baru. `ScaleOut` menutup seluruh leg posisi simbol pada bar eksekusi (alasan exit `scale_out`). Setiap leg dicatat sebagai satu trade saat posisi ditutup; total PnL = jumlah PnL leg (setara harga entry rata-rata tertimbang). Tanpa `ScaleIn/ScaleOut` perilaku identik dengan sebelumnya.
+- **Integrasi portofolio (T1.5/T1.6)**: CLI `amirust backtest-universe --symbols BBCA,BBRI,BMRI [--max-pos N --max-long N --max-short N --max-ranked N --separate-rank]` (atau `--universe file.csv`); API `POST /api/backtest-portfolio` mengembalikan hasil backtest portofolio + `symbol_stats` per simbol + `skipped_symbols`; UI punya mode **Single Simbol / Portofolio**. Mode yang didukung: `Regular`, `RawMulti` (pyramiding/leg dari sinyal entry searah; `Raw`/`Raw2`/`Raw2Multi` dipetakan ke RawMulti), `Rotational` (ganti posisi terburuk, `worst_rank_held` membatasi rank global kandidat). Benchmark dan statistik benchmark belum dihitung pada jalur portofolio (nilai `null`); statistik per simbol berisi jumlah trade, win rate, net PnL, profit factor, dan komisi.
+- **Pilihan PositionScore (dokumen desain)**: formula boleh mengisi variabel `PositionScore` (tampil di overlay/deret `PositionScore`). Jika formula tidak mengisi `PositionScore`, semua kandidat menerima skor `1.0` dan urutan simbol di universe menjadi tie-break.
 
 ### Data layer (`crates/ab-data`, `crates/ab-cli`)
 - **CSV/ASCII importer** generik: deteksi delimiter `, ; tab`, header ID/EN (`Tanggal/Date`, `Open/Buka`, `High/Tertinggi`, `Low/Terendah`, `Close/Tutup`, `Volume`), format tanggal `YYYY-MM-DD`, `DD/MM/YYYY`, `YYYYMMDD`, angka desimal koma & pemisah ribuan, dedupe, sorting, validasi OHLC.
@@ -44,7 +48,7 @@ Status: **v0.1.0 — M3 (Backtest Engine + Data + GUI), M4 (Formula AFL-like + G
   - **Bahasa**: variabel skalar/seri, indexing `arr[i]` dan assignment elemen `arr[i] = x`, `if/else`, `for`, `while`, `break`, `continue` (kondisi skalar; untuk kondisi array gunakan `IIf()` atau `?:`), operator `+ - * / % ^`, perbandingan `== != < <= > >=`, logika `&& || !` (alias `AND OR NOT`), ternary `?:`, compound assignment `+= -= *= /=`, `++`/`--`, blok komentar `/* ... */`, dan **fungsi pengguna** `function Nama(a, b) { ... return expr; }` dengan scope lokal (maks. rekursi 64).
   - **Seri & waktu**: `C/Close`, `O/Open`, `H/High`, `L/Low`, `V/Volume`, `BarCount`, `BarIndex()`, `LastValue(x)`, `Year()`, `Month()`, `Day()`, `DayOfWeek()` (0=Minggu), `DateNum()`, `TimeNum()`.
   - **Indikator & utilitas**: `MA/SMA`, `EMA`, `WMA`, `DEMA`, `TEMA`, `Wilders/SMMA`, `RSI`, `ATR`, `HHV`, `LLV`, `Ref`, `Cross/CrossUp/CrossDown`, `IIf`, `StdDev`, `MACD`, `MACDSignal`, `MACDHist`, `Sum`, `Cum`, `ROC`, `MOM`, `CCI`, `StochK`, `StochD`, `ADX`, `PlusDI`, `MinusDI`, `MFI`, `OBV`, `TRIX`, `WilliamsPercentR/WillR`, `BBandTop/BBandBot/BBandMid`, `DonchianTop/DonchianBot`, `ValueWhen`, `BarsSince`, `HighestSince`, `LowestSince`, `ExRem`, `Flip`; matematika `Abs`, `Max`, `Min`, `Log`, `Log10`, `Exp`, `Sqrt`, `Pow`, `Floor`, `Ceil`, `Round`, `Sign`, `Sin`, `Cos`, `Tan`, `Between`, `IsNaN`.
-  - **Output**: `Buy`, `Sell`, `Short`, `Cover`, `PositionSize`; harga eksekusi per sisi `BuyPrice`, `SellPrice`, `ShortPrice`, `CoverPrice` (array harga; fallback ke timing engine bila kosong/NaN); variabel lain otomatis digambar sebagai overlay chart.
+  - **Output**: `Buy`, `Sell`, `Short`, `Cover`, `PositionSize`; harga eksekusi per sisi `BuyPrice`, `SellPrice`, `ShortPrice`, `CoverPrice` (array harga; fallback ke timing engine bila kosong/NaN); variabel lain (termasuk `PositionScore` untuk skor kandidat) otomatis digambar sebagai overlay chart.
   - **Direktif backtest**:
     - `ApplyStop(stopType, stopMode, amount[, ...])` dengan konstanta `stopTypeLoss=0`, `stopTypeProfit=1`, `stopTypeTrailing=2`, `stopTypeNBar=3`; `stopModeDisable=0`, `stopModePercent=1`, `stopModePoint=2`, `stopModeBars=3`. `amount` boleh skalar atau array per-bar (mis. `2 * ATR(14)`; NaN/0 = nonaktif di bar itu). Eksekusi stop intrabar harian: gap melewati level → fill di open, selain itu di level stop; prioritas stop protektif (loss/trailing) → target profit → N-bar (exit di close). Trailing memakai harga ekstrem sampai bar sebelumnya (tanpa look-ahead intrabar). Argumen ke-4..6 (`exitAtStop`, `volatile`, `Function`) diterima tetapi belum dipakai.
     - `SetTradeDelays(buy, sell, short, cover)` — jumlah bar delay sinyal (0 = eksekusi di close bar sinyal; ≥1 = open/close bar target sesuai timing engine). Default mengikuti timing engine (`next_open`/`next_close` = 1 bar, `same_close` = 0).
@@ -71,6 +75,8 @@ Status: **v0.1.0 — M3 (Backtest Engine + Data + GUI), M4 (Formula AFL-like + G
 - Klik baris trade → chart melompat & menyorot trade tersebut.
 - KPI cards, tabel trade, heatmap return bulanan, manifest run.
 - Tab **Optimasi** (grid parameter + heatmap 2D yang bisa diklik), **Walk-Fwd** (tabel window + kurva OOS gabungan), dan **Monte Carlo** (persentil + histogram).
+- **Mode backtest**: toggle **Single Simbol** / **Portofolio** di panel Pengaturan. Mode portofolio: pilih universe dengan mencentang simbol di watchlist (atau tambah kode `BBCA, BBRI`), atur mode (`Regular`/`RawMulti`/`Rotational`), `max_open_positions`, `max_open_long`, `max_open_short`, `max_ranked`, `worst_rank_held`, `allow_position_shrinking` (via config/API; kontrol UI T1.9), ranking long/short terpisah, dan toggle rotasional.
+- **Hasil portofolio**: KPI & kurva ekuitas gabungan, tab **Per Simbol** (trade, win rate, net PnL, profit factor, komisi), tabel trade dengan kolom & filter simbol; klik trade simbol lain otomatis memuat chart simbol tersebut.
 - Tombol ekspor hasil run: **HTML**, **CSV Trade**, **CSV Equity**, **JSON**.
 - Formula editor + template, parameter slider, form biaya/slippage/sizing/timing/periode/benchmark.
 - Import CSV (paste/upload file), ambil data Yahoo, toast notifikasi, shortcut `Ctrl+Enter` untuk run.
@@ -118,6 +124,7 @@ $BIN import MYSTOCK data.csv   # impor CSV lokal
 $BIN backtest --symbol BBCA --strategy sma_cross --params fast=10,slow=30 --save
 $BIN backtest --symbol BBRI --code "fast = MA(C,20); slow = MA(C,50); Buy = Cross(fast,slow); Sell = Cross(slow,fast); PositionSize = -100;"
 $BIN backtest --symbol BBCA --start 2015-01-01 --end 2025-12-31 --buy-fee 0.15 --sell-fee 0.25 --slippage 0.1 --json > hasil.json
+$BIN backtest-universe --symbols BBCA,BBRI,BMRI --strategy sma_cross --params fast=10,slow=30 --max-pos 2 --max-long 1 --start 2024-01-01 --end 2026-12-30 --save
 $BIN optimize --symbol BBCA --strategy sma_cross --grid fast=5:25:5,slow=30:80:10 --objective sharpe --min-trades 5
 $BIN optimize --symbol BBCA --code 'fast = Optimize("fast", 10, 5, 25, 5); slow = Optimize("slow", 30, 20, 80, 20); Buy = Cross(MA(C, fast), MA(C, slow)); Sell = Cross(MA(C, slow), MA(C, fast)); PositionSize = -100;' --objective sharpe --min-trades 5
 $BIN walkforward --symbol BBCA --strategy sma_cross --grid fast=5:20:5,slow=30:60:10 --is-bars 750 --oos-bars 250 --step-bars 250 --objective cagr --min-trades 3
@@ -130,7 +137,7 @@ $BIN show-run <RUN_ID>       # ID boleh prefiks (mis. 12 karakter pertama)
 ### Tes & build
 ```bash
 cd amirust
-cargo test --workspace          # 32 test: indikator, CSV, engine, anti look-ahead, akuntansi, formula (+Optimize), optimasi, WFA, Monte Carlo, laporan
+cargo test --workspace          # 72 test: ab-core, ab-data, ab-engine (unit + loop portofolio + scaling), ab-indicators, ab-optimize, ab-report, ab-server (2 test endpoint portofolio), ab-strategy
 cd apps/web && npm run build    # build frontend ke apps/web/dist
 ```
 
@@ -170,6 +177,7 @@ amirust/
 | GET | `/api/strategies` | daftar strategi + template formula |
 | POST | `/api/formula/params` | `{code}` → daftar parameter `Optimize()`/`Param()` (nama, default, min, max, step) untuk UI grid |
 | POST | `/api/backtest` | `{symbol, strategy, config, start_date?, end_date?}` → hasil + simpan run; formula menerima `params` opsional |
+| POST | `/api/backtest-portfolio` | `{symbols:[...], strategy, config, portfolio, start_date?, end_date?}` → hasil portofolio (bentuk `BacktestResult`) + `symbol_stats` + `skipped_symbols`; mode `Regular` saja, minimal 2 simbol |
 | POST | `/api/optimize` | `{symbol, strategy, config, start_date?, end_date?, param_ranges:[{name,start,end,step}], objective?, min_trades?, max_combinations?}` → hasil grid search + heatmap; untuk formula `param_ranges` boleh `[]` (rentang dari `Optimize()`) atau berisi subset/override |
 | POST | `/api/walkforward` | `{symbol, strategy, config, start_date?, end_date?, param_ranges, wf:{in_sample_bars, out_sample_bars, step_bars?, anchored?, objective?, min_trades?, max_combinations?}}` → window WFA + kurva OOS gabungan |
 | GET | `/api/runs` | riwayat run |
@@ -184,8 +192,9 @@ amirust/
 > Catatan: sebagian angka di bawah (backtest/optimasi/WFA/BBRI) dihasilkan saat store masih berisi seed lama 2004–2026; store sekarang berisi 909 saham 2020–2026.
 
 - Scrape batch Yahoo 2020-01-02 s.d. 2026-12-30: 1.334 simbol dicoba → 909 diimpor ke `data/` (909 CSV + 909 meta), `amirust list` dan `/api/symbols` membaca 909 simbol; backtest BBCA 2020–2026 berjalan (27 trade, return +11,14%, CAGR 1,52%, max DD 31,66%, Sharpe 0,18).
-- Formula `Optimize()`/`Param()`: `cargo test --workspace` **32 test lulus** (termasuk 3 tes grid/WFA formula + 2 tes DSL Optimize). CLI `amirust optimize --symbol BBCA --code '...Optimize("fast",10,5,25,5)...'`: 20 kombinasi dari deklarasi `Optimize`, terbaik `fast=15, slow=40` Sharpe 0,4225. API `/api/formula/params` mendeteksi parameter, `/api/optimize` dengan `param_ranges: []` memakai rentang `Optimize()`, `/api/walkforward` formula menghasilkan 3 window, `/api/backtest` dengan `params` hasil optimasi tersimpan di manifest.
-- `cargo test --workspace`: **32 test lulus** — indikator (6), CSV importer (3), engine (4: akuntansi buy & hold, komisi/slippage, short profit, **no-lookahead future mutation**), formula (5, termasuk `Optimize()`/`Param` + override parameter), optimize (10: urutan grid & best, kombinasi invalid dilewati, grid formula dari deklarasi/rentang eksplisit, batas kombinasi, WFA rolling/anchored/formula, Monte Carlo deterministik + error tanpa trade), report (4: HTML mandiri, escaping `<script>`, CSV, JSON).
+- Formula `Optimize()`/`Param()`: `cargo test --workspace` **68 test lulus** (termasuk 3 tes grid/WFA formula + 2 tes DSL Optimize). CLI `amirust optimize --symbol BBCA --code '...Optimize("fast",10,5,25,5)...'`: 20 kombinasi dari deklarasi `Optimize`, terbaik `fast=15, slow=40` Sharpe 0,4225. API `/api/formula/params` mendeteksi parameter, `/api/optimize` dengan `param_ranges: []` memakai rentang `Optimize()`, `/api/walkforward` formula menghasilkan 3 window, `/api/backtest` dengan `params` hasil optimasi tersimpan di manifest.
+- `cargo test --workspace`: **75 test lulus** — ab-core (5), ab-data (3), ab-engine (13 unit + 6 loop portofolio/scaling: akuntansi buy & hold, komisi/slippage, short profit, **no-lookahead future mutation**, loop portofolio acceptance, scaling, RawMulti pyramiding, rotasi ganti posisi terburuk, worst_rank_held menolak penggantian), ab-indicators (13), ab-optimize (10: urutan grid & best, kombinasi invalid dilewati, grid formula dari deklarasi/rentang eksplisit, batas kombinasi, WFA rolling/anchored/formula, Monte Carlo deterministik + error tanpa trade), ab-report (4: HTML mandiri, escaping `<script>`, CSV, JSON), ab-server (2: endpoint portofolio — `symbol_stats` & simbol trade, skip simbol tanpa data & terima mode RawMulti/Rotational/worst_rank_held), ab-strategy (19: position_score, SymbolCandidate, generate_symbol_signals, ScaleIn/ScaleOut sebagai field sinyal bukan overlay, dll.).
+- Portfolio end-to-end: `POST /api/backtest-portfolio` BBCA,BBRI,BMRI SMA 10/30 (2024-01-01..2026-12-30, `max_open_positions=2`, `max_open_long=1`) → 11 trade, ekuitas 712 titik, `symbol_stats` BBCA 7 trade / BBRI 4 / BMRI 0; CLI `amirust backtest-universe --symbols BBCA,BBRI,BMRI --strategy sma_cross --params fast=10,slow=30 --max-pos 2 --start 2024-01-01 --end 2026-12-30` → 12 trade, per simbol BBCA 7 / BBRI 5 / BMRI 0. Uji browser headless: mode Portofolio → tambah universe → jalankan → tab Per Simbol & tab Trade dengan filter simbol tampil, 0 error console.
 - `npm run build` (frontend): sukses.
 - Uji API end-to-end via curl: health, symbols, indicators, backtest, optimize (BBCA 9 kombinasi → best `fast=15, slow=30`), walkforward (10 window), montecarlo, export HTML/CSV (header `content-disposition` & isi benar).
 - Uji browser headless (Chrome/CDP): load → Jalankan Backtest → tab **Optimasi** (49 kombinasi, 49 sel heatmap, 1 sel terbaik) → klik sel terbaik menerapkan `fast=9, slow=33` dan menjalankan ulang backtest (98 trade, return +1892,86%) → tab **Walk-Fwd** (19 window, efisiensi OOS/IS 0,09) → tab **Monte Carlo** (1000 simulasi, histogram tampil); tombol ekspor HTML/CSV Trade/CSV Equity/JSON muncul; **0 error console**.
@@ -212,7 +221,7 @@ Sudah (M0–M4 + sebagian M5):
 
 Belum / berikutnya:
 - [ ] **Packaging desktop Tauri 2**: frontend & engine sudah siap, tetapi build Tauri butuh dependensi sistem (`webkit2gtk-4.1`, `libgtk-3-dev`, `libsoup-3.0`, dll.) yang belum terpasang di sandbox ini dan tidak bisa diinstal tanpa sudo. Sementara aplikasi berjalan sebagai server lokal Rust + browser (cross-platform: Linux/Windows/macOS).
-- [ ] Multi-symbol / portfolio universe & rebalancing (engine saat ini single-symbol per run).
+- [ ] Loop portofolio lanjutan: kontrol UI `AllowPositionShrinking` (T1.9), dan benchmark pada jalur portofolio.
 - [ ] Order limit/stop/stop-limit & partial fill (saat ini market next-open/close).
 - [ ] Stress test fee/slippage terotomatis (saat ini bisa dijalankan manual dengan mengubah biaya lalu menjalankan backtest/optimasi).
 - [ ] Run compare (pilih 2 run → overlay ekuitas + diff metrik).
@@ -220,6 +229,26 @@ Belum / berikutnya:
 - [ ] Replay bar-by-bar.
 - [ ] Intraday, dividend/split events eksplisit (kini via adjusted close), ARA/ARB, suspensi.
 - [x] Formula AFL lebih lengkap: indexing, loop, `if/else`, fungsi pengguna, 30+ indikator/fungsi, `ApplyStop`, `SetTradeDelays`, `SetOption` whitelist, `BuyPrice/SellPrice`, error berbaris/kolom.
+- [x] Loop portofolio per bar (T1.1–T1.3, T1.5): `PortfolioConfig` + `ab_engine::portfolio::run_backtest_portfolio` — kalender gabungan, exit dulu, ranking `PositionScore`, slot `MaxOpenPositions/Long/Short`, `MaxRanked`, `SeparateLongShortRank`, endpoint `/api/backtest-portfolio`, CLI `backtest-universe`, mode Portofolio di UI + statistik per simbol.
+- [x] Scaling multi-leg (T1.4): `ScaleIn`/`ScaleOut` (boolean series formula) — tambah leg searah tanpa slot baru, tiap leg jadi trade saat exit, PnL rata-rata tertimbang; `ScaleOut` menutup seluruh posisi simbol.
+- [ ] Loop portofolio lanjutan: kontrol UI `AllowPositionShrinking` (T1.9), benchmark belum.
 - [ ] Benchmark & strategi lintas-simbol, universe test.
+
+### Status G1–G12
+
+| Kapabilitas | Status |
+|---|---|
+| G1 Backtester portofolio multi-simulasi, loop per bar, kas/ekuitas bersama, ranking `PositionScore`, `MaxOpenPositions/Long/Short`, `MaxRanked`, `SeparateLongShortRank` (mode rotasi) | Sebagian (loop per bar, exit sebelum entry, ranking & slot terimplementasi; `RawMulti` pyramiding, `Rotational`+`worst_rank_held` (global rank) selesai; `AllowPositionShrinking` engine/config/API selesai, kontrol UI T1.9; kombinasi long/short tingkat lanjut belum) |
+| G2 Mode backtest Regular/RawMulti/Rotational + sigScaleIn/sigScaleOut | Sebagian (`Regular`, `RawMulti`/Raw/Raw2/Raw2Multi→pyramiding, `Rotational`+`worst_rank_held` berfungsi; scaling `ScaleIn`/`ScaleOut` selesai; `AllowPositionShrinking` engine/config/API selesai) |
+| G3 ApplyStop lanjasan, precedence, kode exit 1–6 | Belum (status quo: argumen ke-4..6 diabaikan) |
+| G4 Opsi eksekusi (PriceBoundChecking, HoldMinBars/Days, MaxTraded, SettlementDelay, dll.) | Belum |
+| G5 Komisi 5 tier, margin, bunga, futures | Belum |
+| G6 Metrik AmiBroker (K-Ratio, Ulcer, UPI, dll.) + All/Long/Short | Belum |
+| G7 Raporan multi-halaman `html_bundle` | Belum |
+| G8 Optimasi non-exhaustive, Optimize.csv, 1–10 parameter | Belum (grid 2D masih) |
+| G9 Walk-Forward multi-simulasi, composite equity | Belum (tergantung G1) |
+| G10 Opsi Monte Carlo baru | Belum |
+| G11 Custom Backtester Interface | Ditunda (Fase 7) |
+| G12 AFL multi-simulasi | Ditunda (Fase 8) |
 
 Catatan data: data tersimpan saat ini adalah hasil batch Yahoo Finance **adjusted** (2020-01-02 s.d. 2026-12-30) untuk 909 saham, bukan harga mentah database AmiBroker — jadi hasil backtest belum akan identik dengan AmiBroker. Yahoo `.JK` tidak selalu lengkap (delisted, warrant, suspensi, histori pendek; WSKT hanya 4 bar) → gunakan CSV importer dan cek kolom `adjusted`/sumber di badge chart & manifest. Fixed income/rights issue mengandalkan adjusted close Yahoo; tanpa data adjusted, hasil dapat bias.

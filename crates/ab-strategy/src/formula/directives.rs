@@ -82,7 +82,8 @@ pub fn handle_directive(
                     vm.directives.options.insert(key, OptionValue::Num(1.0));
                 }
                 "ALLOWPOSITIONSHRINKING" => {
-                    // Engine selalu menyesuaikan kuantitas dengan kas yang tersedia.
+                    // Nilai dipakai engine: true = potong qty ke kas tersedia; false = tolak entry bila kas tidak cukup.
+                    // Default: single-symbol = true (kompatibel lama), portfolio = PortfolioConfig.allow_position_shrinking.
                     vm.directives
                         .options
                         .insert(key, OptionValue::Num(if x != 0.0 { 1.0 } else { 0.0 }));

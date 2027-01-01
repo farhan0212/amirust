@@ -781,6 +781,8 @@ impl<'a> Vm<'a> {
             sell_price: None,
             short_price: None,
             cover_price: None,
+            scale_in: None,
+            scale_out: None,
             directives: crate::TradeDirectives::default(),
             series: BTreeMap::new(),
         };
@@ -794,6 +796,12 @@ impl<'a> Vm<'a> {
         sig.sell_price = to_opt_vec(find("SELLPRICE"));
         sig.short_price = to_opt_vec(find("SHORTPRICE"));
         sig.cover_price = to_opt_vec(find("COVERPRICE"));
+        if find("SCALEIN").is_some() {
+            sig.scale_in = Some(to_bool(find("SCALEIN")));
+        }
+        if find("SCALEOUT").is_some() {
+            sig.scale_out = Some(to_bool(find("SCALEOUT")));
+        }
         {
             let mut dirs = crate::TradeDirectives::default();
             dirs.trade_delays = self.directives.trade_delays.map(|d| {
@@ -809,6 +817,9 @@ impl<'a> Vm<'a> {
             }
             if let Some(OptionValue::Num(x)) = self.directives.options.get("ROUNDLOTSIZE") {
                 dirs.round_lot_size = Some(x.round().max(1.0) as u32);
+            }
+            if let Some(OptionValue::Num(x)) = self.directives.options.get("ALLOWPOSITIONSHRINKING") {
+                dirs.allow_position_shrinking = Some(*x != 0.0);
             }
             for sd in &self.directives.stops {
                 let kind = match sd.stop_type.round() as i32 {
@@ -867,6 +878,8 @@ impl<'a> Vm<'a> {
             "SELLPRICE",
             "SHORTPRICE",
             "COVERPRICE",
+            "SCALEIN",
+            "SCALEOUT",
         ];
         let mut names: Vec<&String> = globals.keys().collect();
         names.sort();

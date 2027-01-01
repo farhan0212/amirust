@@ -1,5 +1,5 @@
 <script lang="ts">
-  import type { BacktestResult, StrategyDescriptor, Trade } from '../lib/types';
+  import type { BacktestResult, PortfolioSymbolStat, StrategyDescriptor, Trade } from '../lib/types';
   import {
     fmtCompactIdr,
     formatDateShort,
@@ -23,6 +23,7 @@
 
   let activeTab:
     | 'summary'
+    | 'symbols'
     | 'trades'
     | 'monthly'
     | 'manifest'
@@ -30,8 +31,19 @@
     | 'walkforward'
     | 'montecarlo' = 'summary';
 
+  let tradeSymbolFilter = 'ALL';
+
   $: m = result?.metrics;
   $: kpis = m ? buildKpis(m) : [];
+  $: symbolStats = ((result as any)?.symbol_stats ?? []) as PortfolioSymbolStat[];
+  $: isPortfolio = symbolStats.length > 0 || !!(result?.manifest.config as any)?.portfolio;
+  $: tradeSymbols = result
+    ? Array.from(new Set(result.trades.map((t) => t.symbol).filter((s): s is string => !!s)))
+    : [];
+  $: if (result) tradeSymbolFilter = 'ALL';
+  $: filteredTrades = result
+    ? result.trades.filter((t) => tradeSymbolFilter === 'ALL' || t.symbol === tradeSymbolFilter)
+    : [];
 
   function buildKpis(m: any) {
     return [
@@ -104,6 +116,11 @@
 <div class="card results-card">
   <div class="tabs">
     <button class="tab" class:active={activeTab === 'summary'} on:click={() => (activeTab = 'summary')}>Ringkasan</button>
+    {#if isPortfolio}
+      <button class="tab" class:active={activeTab === 'symbols'} on:click={() => (activeTab = 'symbols')}>
+        Per Simbol <span class="count">{symbolStats.length}</span>
+      </button>
+    {/if}
     <button class="tab" class:active={activeTab === 'trades'} on:click={() => (activeTab = 'trades')}>
       Trade <span class="count">{result?.trades.length ?? 0}</span>
     </button>
@@ -144,35 +161,115 @@
           </div>
         {/each}
       </div>
-    {:else if activeTab === 'trades'}
-      {#if result.trades.length === 0}
-        <div class="empty-state">Tidak ada trade yang dieksekusi pada periode ini.</div>
+      {#if isPortfolio}
+        <div class="section-label" style="margin-top:14px;">Ringkasan per Simbol</div>
+        <div class="table-wrap">
+          <table class="trades">
+            <thead>
+              <tr>
+                <th class="left">Simbol</th>
+                <th>Trade</th>
+                <th>Win Rate</th>
+                <th>Net PnL</th>
+                <th>Profit Factor</th>
+                <th>Komisi</th>
+              </tr>
+            </thead>
+            <tbody>
+              {#each symbolStats as s (s.symbol)}
+                <tr>
+                  <td class="left"><span class="sym-code">{s.symbol}</span></td>
+                  <td>{s.trades}</td>
+                  <td>{fmtPctPlain(s.win_rate)}</td>
+                  <td class={toneClass(s.net_pnl)}>{fmtIdr(s.net_pnl)}</td>
+                  <td>{fmtNum(s.profit_factor, 2)}</td>
+                  <td class="muted">{fmtIdr(s.commission)}</td>
+                </tr>
+              {/each}
+            </tbody>
+          </table>
+        </div>
+      {/if}
+    {:else if activeTab === 'symbols'}
+      {#if symbolStats.length === 0}
+        <div class="empty-state">Tidak ada statistik per simbol untuk run ini.</div>
       {:else}
         <div class="table-wrap">
           <table class="trades">
             <thead>
               <tr>
+                <th class="left">Simbol</th>
+                <th>Bar</th>
+                <th>Rentang</th>
+                <th>Trade</th>
+                <th>Menang</th>
+                <th>Win Rate</th>
+                <th>Net PnL</th>
+                <th>Profit Factor</th>
+                <th>Komisi</th>
+              </tr>
+            </thead>
+            <tbody>
+              {#each symbolStats as s (s.symbol)}
+                <tr>
+                  <td class="left"><span class="sym-code">{s.symbol}</span></td>
+                  <td>{s.bars.toLocaleString('id-ID')}</td>
+                  <td class="muted">{formatDateShort(s.start_ts)} – {formatDateShort(s.end_ts)}</td>
+                  <td>{s.trades}</td>
+                  <td>{s.wins}</td>
+                  <td>{fmtPctPlain(s.win_rate)}</td>
+                  <td class={toneClass(s.net_pnl)}>{fmtIdr(s.net_pnl)}</td>
+                  <td>{fmtNum(s.profit_factor, 2)}</td>
+                  <td class="muted">{fmtIdr(s.commission)}</td>
+                </tr>
+              {/each}
+            </tbody>
+          </table>
+        </div>
+      {/if}
+    {:else if activeTab === 'trades'}
+      {#if result.trades.length === 0}
+        <div class="empty-state">Tidak ada trade yang dieksekusi pada periode ini.</div>
+      {:else}
+        {#if tradeSymbols.length > 0}
+          <div style="display:flex; align-items:center; gap:8px; margin-bottom:8px;">
+            <span class="muted" style="font-size:12px;">Filter simbol</span>
+            <select bind:value={tradeSymbolFilter} style="width:auto; min-width:130px;">
+              <option value="ALL">Semua ({result.trades.length})</option>
+              {#each tradeSymbols as sym}
+                <option value={sym}>{sym}</option>
+              {/each}
+            </select>
+          </div>
+        {/if}
+        <div class="table-wrap">
+          <table class="trades">
+            <thead>
+              <tr>
                 <th>#</th>
+                {#if isPortfolio}<th class="left">Simbol</th>{/if}
                 <th class="left">Sisi</th>
                 <th class="left">Entry</th>
                 <th class="left">Exit</th>
                 <th>Qty</th>
-                <th>Harga Entry</th>
+                <th>Harga Entry (Avg)</th>
                 <th>Harga Exit</th>
                 <th>PnL</th>
                 <th>PnL %</th>
                 <th>Komisi</th>
                 <th>Bar</th>
+                <th class="left">Alasan</th>
               </tr>
             </thead>
             <tbody>
-              {#each result.trades as tr (tr.id)}
+              {#each filteredTrades as tr (tr.id)}
                 <tr
                   class:selected={tr.id === selectedTradeId}
                   on:click={() => onSelectTrade(tr)}
                   title="Klik untuk fokus ke chart"
                 >
                   <td>{tr.id}</td>
+                  {#if isPortfolio}<td class="left"><span class="sym-code">{tr.symbol ?? '—'}</span></td>{/if}
                   <td class="left">
                     <span class="badge {tr.side === 'long' ? 'green' : 'red'}">{tr.side === 'long' ? 'LONG' : 'SHORT'}</span>
                     {#if tr.exit_reason === 'end_of_data'}<span class="badge amber" style="margin-left:4px;">akhir data</span>{/if}
@@ -186,6 +283,7 @@
                   <td class={toneClass(tr.pnl_pct)}>{fmtPct(tr.pnl_pct)}</td>
                   <td class="muted">{fmtIdr(tr.commission)}</td>
                   <td>{tr.bars_held}</td>
+                  <td class="left muted">{tr.exit_reason}</td>
                 </tr>
               {/each}
             </tbody>

@@ -8,6 +8,8 @@
     IndicatorConfig,
     IndicatorLine,
     Instrument,
+    PortfolioConfig,
+    PortfolioResult,
     RunSummary,
     StrategyDescriptor,
     SymbolInfo,
@@ -75,8 +77,22 @@
     end_date: '',
   };
 
+  // Mode backtest: single simbol (default) atau portofolio multi-simbol (T1.5)
+  let runMode: 'single' | 'portfolio' = 'single';
+  let universe: string[] = [];
+  let universeInput = '';
+  let pfMaxPositions: number = 5;
+  let pfMaxLong: number | null | undefined = null;
+  let pfMaxShort: number | null | undefined = null;
+  let pfMaxRanked: number | null | undefined = null;
+  let pfSeparateRank = false;
+  let pfBacktestMode: PortfolioConfig['backtest_mode'] = 'regular';
+  let pfRotational = false;
+  let pfWorstRankHeld: number | null | undefined = null;
+  let pfAllowPositionShrinking = false;
+
   // Result & history
-  let result: BacktestResult | null = null;
+  let result: BacktestResult | PortfolioResult | null = null;
   let selectedTradeId: number | null = null;
   let running = false;
   let runs: RunSummary[] = [];
@@ -108,8 +124,13 @@
 
   $: activeStrategyDesc = strategies.find((s) => s.name === strategyMode);
   $: overlayLines = indicatorLines.map((l) => l); // reaktif sederhana
-  $: formulaLines = result && bars.length ? buildFormulaLines(result, bars) : [];
+  $: isPortfolioResult = !!(result?.manifest.config?.portfolio);
+  $: formulaLines = result && bars.length && !isPortfolioResult ? buildFormulaLines(result, bars) : [];
   $: activeInfo = symbols.find((s) => s.symbol === activeSymbol);
+  $: canRun = runMode === 'portfolio' ? universe.length >= 2 : !!activeSymbol && !loadingBars;
+  $: chartTrades = result
+    ? result.trades.filter((t) => !t.symbol || t.symbol === activeSymbol)
+    : [];
   // Dependensi eksplisit agar reactive statement ikut diperbarui saat state berubah.
   $: basePayload = buildBasePayload(activeSymbol, strategyMode, strategyParams, formulaCode, config, formulaParamsOverride);
 
@@ -153,6 +174,55 @@
       start: null,
       end: null,
     };
+  }
+
+  function optionalCount(v: number | null | undefined): number | null {
+    if (v === null || v === undefined) return null;
+    const n = Number(v);
+    return Number.isFinite(n) && n > 0 ? Math.floor(n) : null;
+  }
+
+  function buildPortfolioConfig(): PortfolioConfig {
+    return {
+      max_open_positions: Math.max(1, Math.floor(Number(pfMaxPositions) || 1)),
+      max_open_long: optionalCount(pfMaxLong),
+      max_open_short: optionalCount(pfMaxShort),
+      worst_rank_held: optionalCount(pfWorstRankHeld),
+      max_ranked: optionalCount(pfMaxRanked),
+      separate_long_short_rank: pfSeparateRank,
+      rotational: pfRotational || pfBacktestMode === 'rotational',
+      backtest_mode: pfBacktestMode,
+      allow_position_shrinking: pfAllowPositionShrinking,
+    };
+  }
+
+  function toggleUniverse(sym: string) {
+    if (universe.includes(sym)) {
+      universe = universe.filter((s) => s !== sym);
+    } else {
+      universe = [...universe, sym];
+    }
+  }
+
+  function addUniverseInput() {
+    const parts = universeInput
+      .split(/[\s,;]+/)
+      .map((s) => s.trim().toUpperCase().replace(/\.JK$/, ''))
+      .filter(Boolean);
+    for (const p of parts) {
+      if (!universe.includes(p)) universe = [...universe, p];
+    }
+    universeInput = '';
+  }
+
+  function removeUniverse(sym: string) {
+    universe = universe.filter((s) => s !== sym);
+  }
+
+  function ensureActiveInUniverse() {
+    if (activeSymbol && !universe.includes(activeSymbol)) {
+      universe = [...universe, activeSymbol];
+    }
   }
 
   function buildBasePayload(
@@ -247,15 +317,17 @@
     }
   }
 
-  async function selectSymbol(sym: string) {
+  async function selectSymbol(sym: string, keepResult = false) {
     if (!sym) return;
     activeSymbol = sym;
     loadingBars = true;
     bars = [];
     indicatorLines = [];
     instrument = null;
-    result = null;
-    selectedTradeId = null;
+    if (!keepResult) {
+      result = null;
+      selectedTradeId = null;
+    }
     try {
       const data = await api.getBars(sym);
       if (activeSymbol !== sym) return;
@@ -314,19 +386,30 @@
       });
   }
 
-  function selectTrade(tr: Trade) {
+  async function selectTrade(tr: Trade) {
     selectedTradeId = tr.id;
+    if (tr.symbol && tr.symbol !== activeSymbol) {
+      await selectSymbol(tr.symbol, true);
+    }
+    await new Promise((r) => setTimeout(r, 0));
     chartRef?.focusTrade?.(tr);
   }
 
   async function loadRun(r: RunSummary) {
     try {
       const res = await api.getRun(r.id);
-      if (res.manifest.symbol !== activeSymbol) {
-        await selectSymbol(res.manifest.symbol);
-      }
+      const isPf = !!res.manifest.config?.portfolio;
+      const syms = res.manifest.symbol.split(',').map((s) => s.trim()).filter(Boolean);
       result = res;
       selectedTradeId = null;
+      if (isPf) {
+        runMode = 'portfolio';
+        universe = syms;
+      }
+      const chartSym = isPf ? (syms.includes(activeSymbol) ? activeSymbol : syms[0]) : res.manifest.symbol;
+      if (chartSym && chartSym !== activeSymbol) {
+        await selectSymbol(chartSym, true);
+      }
       toast(`Run ${res.manifest.id.slice(0, 10)} dimuat`, 'info');
     } catch (e) {
       toast('Gagal memuat run: ' + errText(e), 'error');
@@ -335,6 +418,10 @@
 
   async function runBacktest() {
     if (running) return;
+    if (runMode === 'portfolio') {
+      await runPortfolioBacktest();
+      return;
+    }
     if (!activeSymbol) {
       toast('Pilih simbol terlebih dahulu', 'error');
       return;
@@ -350,6 +437,37 @@
       await loadRuns();
     } catch (e) {
       toast('Backtest gagal: ' + errText(e), 'error');
+    } finally {
+      running = false;
+    }
+  }
+
+  async function runPortfolioBacktest() {
+    if (running) return;
+    if (universe.length < 2) {
+      toast('Backtest portofolio butuh minimal 2 simbol di universe', 'error');
+      return;
+    }
+    running = true;
+    try {
+      const res = await api.runBacktestPortfolio({
+        symbols: universe,
+        strategy: buildStrategyPayload(),
+        config: buildConfigPayload(),
+        portfolio: buildPortfolioConfig(),
+        start_date: config.start_date || null,
+        end_date: config.end_date || null,
+      });
+      result = res;
+      selectedTradeId = null;
+      const skipped = res.skipped_symbols?.length ? ` · dilewati: ${res.skipped_symbols.join(', ')}` : '';
+      toast(
+        `Portofolio selesai: ${res.metrics.trades} trade, return ${fmtPct(res.metrics.total_return)}${skipped}`,
+        'success',
+      );
+      await loadRuns();
+    } catch (e) {
+      toast('Backtest portofolio gagal: ' + errText(e), 'error');
     } finally {
       running = false;
     }
@@ -481,9 +599,9 @@
     </div>
   {/if}
 
-  <button class="primary" style="padding:8px 16px; display:flex; gap:8px; align-items:center;" on:click={runBacktest} disabled={running || loadingBars || !activeSymbol} title="Ctrl+Enter">
+  <button class="primary" style="padding:8px 16px; display:flex; gap:8px; align-items:center;" on:click={runBacktest} disabled={running || !canRun} title="Ctrl+Enter">
     {#if running}<span class="spinner"></span>{/if}
-    {running ? 'Menghitung…' : '▶ Jalankan Backtest'}
+    {running ? 'Menghitung…' : runMode === 'portfolio' ? '▶ Jalankan Portofolio' : '▶ Jalankan Backtest'}
   </button>
 </header>
 
@@ -501,6 +619,15 @@
         {/if}
         {#each symbols as s (s.symbol)}
           <div class="sym-row" class:active={s.symbol === activeSymbol} on:click={() => selectSymbol(s.symbol)} role="button" tabindex="0" on:keydown={(e) => e.key === 'Enter' && selectSymbol(s.symbol)}>
+            {#if runMode === 'portfolio'}
+              <input
+                type="checkbox"
+                checked={universe.includes(s.symbol)}
+                on:click|stopPropagation={() => toggleUniverse(s.symbol)}
+                title="Masukkan/keluarkan dari universe portofolio"
+                style="margin:0 2px 0 0; flex:0 0 auto;"
+              />
+            {/if}
             <span class="sym-code">{s.symbol}</span>
             <span class="sym-meta">
               {s.bars.toLocaleString('id-ID')} bar<br />
@@ -601,7 +728,7 @@
           {bars}
           overlays={overlayLines}
           {formulaLines}
-          trades={result?.trades ?? []}
+          trades={chartTrades}
           {selectedTradeId}
           chartHeight={390}
           emptyMessage="Pilih simbol di kiri, atau ambil data IDX dari Yahoo (mis. BBCA) / impor CSV."
@@ -663,6 +790,113 @@
         {/if}
       </div>
       <div class="settings-body">
+        <div class="section-label" style="margin-top:0;">Mode Backtest</div>
+        <div style="display:flex; gap:6px; margin-bottom:10px;">
+          <button
+            type="button"
+            class={runMode === 'single' ? 'primary' : 'ghost'}
+            style="flex:1; padding:7px 8px;"
+            on:click={() => (runMode = 'single')}
+          >
+            Single Simbol
+          </button>
+          <button
+            type="button"
+            class={runMode === 'portfolio' ? 'primary' : 'ghost'}
+            style="flex:1; padding:7px 8px;"
+            on:click={() => {
+              runMode = 'portfolio';
+              ensureActiveInUniverse();
+            }}
+          >
+            Portofolio
+          </button>
+        </div>
+        {#if runMode === 'portfolio'}
+          <div class="formula-hint" style="margin-bottom:10px;">
+            Centang simbol di watchlist (atau tambahkan kode di bawah). Butuh minimal 2 simbol.
+            Entry/exit memakai aturan engine yang sama; ukuran posisi dari ekuitas portofolio.
+          </div>
+          <div style="display:flex; flex-wrap:wrap; gap:5px; margin-bottom:8px;">
+            {#if universe.length === 0}
+              <span class="muted" style="font-size:11px;">Universe kosong.</span>
+            {/if}
+            {#each universe as sym (sym)}
+              <span class="badge blue" style="display:inline-flex; gap:5px; align-items:center;">
+                {sym}
+                <button
+                  type="button"
+                  on:click={() => removeUniverse(sym)}
+                  title="Hapus dari universe"
+                  style="all:unset; cursor:pointer; font-weight:700; line-height:1;"
+                >×</button>
+              </span>
+            {/each}
+          </div>
+          <div class="row" style="margin-bottom:10px;">
+            <input
+              placeholder="Tambah simbol: BBCA, BBRI"
+              bind:value={universeInput}
+              on:keydown={(e) => {
+                if (e.key === 'Enter' || e.key === ',') {
+                  e.preventDefault();
+                  addUniverseInput();
+                }
+              }}
+            />
+            <button class="ghost small" type="button" on:click={addUniverseInput} style="white-space:nowrap;">Tambah</button>
+          </div>
+          <div class="field-grid">
+            <label class="field">
+              Maks. posisi terbuka
+              <input type="number" min="1" max="50" step="1" bind:value={pfMaxPositions} />
+            </label>
+            <label class="field">
+              Mode backtest
+              <select bind:value={pfBacktestMode}>
+                <option value="regular">Regular</option>
+                <option value="rawmulti">RawMulti (pyramiding)</option>
+                <option value="rotational">Rotational</option>
+                <option value="raw">Raw (→ RawMulti)</option>
+                <option value="raw2">Raw2 (→ RawMulti)</option>
+                <option value="raw2multi">Raw2Multi (→ RawMulti)</option>
+              </select>
+            </label>
+            <label class="field">
+              Maks. posisi long
+              <input type="number" min="1" step="1" placeholder="tanpa batas" bind:value={pfMaxLong} />
+            </label>
+            <label class="field">
+              Maks. posisi short
+              <input type="number" min="1" step="1" placeholder="tanpa batas" bind:value={pfMaxShort} />
+            </label>
+            <label class="field">
+              Maks. kandidat (ranked)
+              <input type="number" min="1" step="1" placeholder="tanpa batas" bind:value={pfMaxRanked} />
+            </label>
+            <label class="field">
+              Worst rank held
+              <input type="number" min="1" step="1" placeholder="tanpa batas" bind:value={pfWorstRankHeld} />
+            </label>
+            <label class="check" style="grid-column: 1 / 3;">
+              <input type="checkbox" bind:checked={pfSeparateRank} /> Ranking long &amp; short terpisah
+            </label>
+            <label class="check" style="grid-column: 1 / 3;">
+              <input type="checkbox" bind:checked={pfRotational} /> Rotasional (ganti posisi terburuk)
+            </label>
+            <label class="check" style="grid-column: 1 / 3;">
+              <input type="checkbox" bind:checked={pfAllowPositionShrinking} /> AllowPositionShrinking (potong qty bila kas tidak cukup)
+            </label>
+          </div>
+          <div class="formula-hint" style="margin-bottom:10px;">
+            Mode: <b>Regular</b> (satu posisi/simbol), <b>RawMulti</b> (pyramiding/leg), <b>Rotational</b> (ganti posisi terburuk).
+            <code>worst_rank_held</code> membatasi rank kandidat yang boleh masuk/mengganti.
+            <code>AllowPositionShrinking</code>: default off (entry ditolak bila kas tidak cukup), on = qty dipotong.
+            Formula: <code>PositionScore</code> (skor ranking), <code>PositionSize</code> (ukuran posisi/leg),
+            <code>ScaleIn</code>/<code>ScaleOut</code> (tambah leg / tutup seluruh posisi simbol).
+          </div>
+        {/if}
+
         <label class="field">
           Strategi
           <select value={strategyMode} on:change={(e) => chooseStrategy((e.currentTarget as HTMLSelectElement).value)}>
@@ -686,7 +920,7 @@
           <div class="formula-hint">
             <b>AFL-like:</b> seri <code>C O H L V</code>, <code>BarCount</code>, <code>BarIndex()</code>. Bahasa: <code>arr[i]</code>, <code>if/else</code>, <code>for</code>, <code>while</code>, <code>break</code>, <code>continue</code>, <code>function Nama(a) &#123; return ...; &#125;</code>, <code>+= -= *= /=</code>, <code>++ --</code>, <code>?:</code>, <code>^</code>, <code>AND OR NOT</code>, <code>/* */</code>.
             Indikator: <code>MA EMA WMA DEMA TEMA RSI ATR ADX ±DI MACD Stochastic CCI MFI OBV TRIX Williams%R Bollinger Donchian</code>; utilitas: <code>HHV LLV Ref Cross Sum Cum ROC MOM ValueWhen BarsSince HighestSince LowestSince ExRem Flip LastValue</code>; waktu: <code>Year Month Day DayOfWeek DateNum</code>.
-            Output: <code>Buy, Sell, Short, Cover, PositionSize</code> (negatif = % ekuitas, positif = nominal IDR); <code>BuyPrice/SellPrice/ShortPrice/CoverPrice</code> untuk harga eksekusi.
+            Output: <code>Buy, Sell, Short, Cover, PositionSize</code> (negatif = % ekuitas, positif = nominal IDR), <code>PositionScore</code> (skor ranking kandidat portofolio; kosong = 1), <code>ScaleIn</code>/<code>ScaleOut</code> (tambah leg / tutup posisi simbol di mode portofolio); <code>BuyPrice/SellPrice/ShortPrice/CoverPrice</code> untuk harga eksekusi.
             Backtest: <code>ApplyStop(stopTypeLoss|stopTypeProfit|stopTypeTrailing|stopTypeNBar, stopModePercent|stopModePoint|stopModeBars, amount)</code>, <code>SetTradeDelays(buy, sell, short, cover)</code>, <code>SetOption("InitialEquity"|"RoundLotSize"|"MaxOpenPositions"|"AllowPositionShrinking"|"ActivateStopsImmediately", nilai)</code>.
             Variabel lain otomatis digambar sebagai overlay. Optimasi grid: <code>fast = Optimize("fast", 10, 5, 25, 5);</code> (alias <code>Param</code>) — juga terdeteksi di dalam <code>function</code>/loop.
             {#if Object.keys(formulaParamsOverride).length}
@@ -815,9 +1049,9 @@
           </label>
         </div>
 
-        <button class="primary run-btn" on:click={runBacktest} disabled={running || loadingBars || !activeSymbol}>
+        <button class="primary run-btn" on:click={runBacktest} disabled={running || !canRun}>
           {#if running}<span class="spinner"></span>{/if}
-          {running ? 'Menghitung backtest…' : '▶ Jalankan Backtest'}
+          {running ? 'Menghitung backtest…' : runMode === 'portfolio' ? '▶ Jalankan Portofolio' : '▶ Jalankan Backtest'}
         </button>
         <div class="formula-hint" style="text-align:center;">Ctrl+Enter · preset biaya IDX beli 0,15% / jual 0,25% · lot 100</div>
       </div>

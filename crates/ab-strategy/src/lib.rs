@@ -3,7 +3,7 @@
 //! Menghasilkan `SignalSet`: sinyal entry/exit long/short per bar, plus hint
 //! ukuran posisi (persen ekuitas / nominal tetap) dan deret overlay untuk chart.
 
-use ab_core::{Bar, StrategySelection};
+use ab_core::{Bar, BarSeries, StrategySelection};
 use ab_indicators as ta;
 use serde::Serialize;
 use std::collections::BTreeMap;
@@ -80,6 +80,9 @@ pub struct TradeDirectives {
     pub initial_equity: Option<f64>,
     /// SetOption("RoundLotSize", ...): menimpa ukuran lot instrumen.
     pub round_lot_size: Option<u32>,
+    /// SetOption("AllowPositionShrinking", ...): true = potong qty ke kas tersedia; false = tolak.
+    /// None = tidak diset formula (engine pakai default konteksnya).
+    pub allow_position_shrinking: Option<bool>,
     pub stops: Vec<StopSpec>,
 }
 
@@ -98,6 +101,9 @@ pub struct SignalSet {
     pub sell_price: Option<Vec<f64>>,
     pub short_price: Option<Vec<f64>>,
     pub cover_price: Option<Vec<f64>>,
+    /// Penanda scaling dari formula (`ScaleIn`, `ScaleOut`), boolean series.
+    pub scale_in: Option<Vec<bool>>,
+    pub scale_out: Option<Vec<bool>>,
     pub directives: TradeDirectives,
     /// Deret variabel pengguna untuk overlay chart (boleh berisi NaN).
     pub series: BTreeMap<String, Vec<f64>>,
@@ -116,6 +122,8 @@ impl SignalSet {
             sell_price: None,
             short_price: None,
             cover_price: None,
+            scale_in: None,
+            scale_out: None,
             directives: TradeDirectives::default(),
             series: BTreeMap::new(),
         }
@@ -222,6 +230,65 @@ fn cols(bars: &[Bar]) -> (Vec<f64>, Vec<f64>, Vec<f64>, Vec<f64>, Vec<f64>) {
         bars.iter().map(|b| b.close).collect(),
         bars.iter().map(|b| b.volume).collect(),
     )
+}
+
+impl SignalSet {
+    /// Skor kandidat (PositionScore).
+    ///
+    /// Bila formula mengisi variabel `PositionScore` (deret), nilai skornya
+    /// adalah nilai terakhir finite dari deret tersebut. Jika formula tidak
+    /// mengisi `PositionScore`, semua kandidat menerima 1.0 dan urutan
+    /// simbol di universe menjadi tie-break (pilihan rencana, dicatat di README).
+    pub fn position_score(&self) -> f64 {
+        for (k, vals) in &self.series {
+            if k.eq_ignore_ascii_case("POSITIONSCORE") {
+                for v in vals.iter().rev() {
+                    if v.is_finite() {
+                        return *v;
+                    }
+                }
+                break;
+            }
+        }
+        1.0
+    }
+}
+
+/// Kandidat satu simbol untuk mode portofolio: SignalSet + skor kandidat.
+#[derive(Clone, Debug)]
+pub struct SymbolCandidate {
+    pub symbol: String,
+    pub signal: SignalSet,
+    pub position_score: f64,
+}
+
+/// Evaluasi strategi per simbol. Setiap simbol memakai hanya bar simbol itu
+/// sendiri (tanpa `Foreign`).
+pub fn generate_symbol_signals(
+    symbols: &[String],
+    selection: &StrategySelection,
+    series: &[BarSeries],
+) -> Result<Vec<SymbolCandidate>, StrategyError> {
+    let mut out = Vec::new();
+    for sym in symbols {
+        let Some(s) = series.iter().find(|s| &s.symbol == sym) else {
+            return Err(StrategyError::Formula(format!(
+                "data tidak tersedia untuk simbol {sym}"
+            )));
+        };
+        if s.bars.is_empty() {
+            return Err(StrategyError::Formula(format!(
+                "data kosong untuk simbol {sym}"
+            )));
+        }
+        let signal = generate(selection, &s.bars)?;
+        out.push(SymbolCandidate {
+            symbol: sym.clone(),
+            position_score: signal.position_score(),
+            signal,
+        });
+    }
+    Ok(out)
 }
 
 pub fn generate(selection: &StrategySelection, bars: &[Bar]) -> Result<SignalSet, StrategyError> {
@@ -410,5 +477,55 @@ PositionSize = -50;"#;
         assert!(formula::eval_formula(r#"x = Optimize("fast, 10, 5, 25, 5); Buy = C > x;"#, &bars).is_err());
         // string di luar Optimize ditolak saat evaluasi
         assert!(formula::eval_formula(r#"Buy = "x" == C;"#, &bars).is_err());
+    }
+
+    fn ser(symbol: &str, closes: &[f64]) -> BarSeries {
+        let bars = mk_bars(closes);
+        BarSeries::new(symbol, false, bars)
+    }
+
+    #[test]
+    fn position_score_from_formula_variable() {
+        let bars = mk_bars(&[10.0, 11.0, 12.0, 13.0]);
+        let code = "PositionScore = 3; Buy = C > 100;";
+        let sig = formula::eval_formula(code, &bars).unwrap();
+        // PositionScore dicatat sebagai variabel series (key atas).
+        assert!(sig.series.contains_key("POSITIONSCORE"));
+        assert_eq!(sig.series["POSITIONSCORE"].len(), 4);
+        assert!(sig.series["POSITIONSCORE"].iter().all(|x| *x == 3.0));
+        assert_eq!(sig.position_score(), 3.0);
+    }
+
+    #[test]
+    fn position_score_defaults_to_one() {
+        let bars = mk_bars(&[10.0, 11.0, 12.0, 13.0]);
+        let code = "Buy = C > 100;";
+        let sig = formula::eval_formula(code, &bars).unwrap();
+        assert!(!sig.series.contains_key("POSITIONSCORE"));
+        // Tanpa PositionScore semua kandidat menerima 1.0.
+        assert_eq!(sig.position_score(), 1.0);
+    }
+
+    #[test]
+    fn generate_symbol_signals_evaluates_each_symbol_alone() {
+        let symbols: Vec<String> = vec!["SYM_A".into(), "SYM_B".into()];
+        let series = vec![
+            ser("SYM_A", &[100.0, 110.0, 105.0, 120.0, 115.0, 130.0, 125.0, 140.0]),
+            ser("SYM_B", &[50.0, 45.0, 55.0, 40.0, 60.0, 35.0, 65.0, 30.0]),
+        ];
+        let selection = StrategySelection::Builtin {
+            name: "buy_hold".into(),
+            params: serde_json::json!({}),
+        };
+        let cands = generate_symbol_signals(&symbols, &selection, &series).unwrap();
+        assert_eq!(cands.len(), 2);
+        for (i, c) in cands.iter().enumerate() {
+            assert_eq!(c.symbol, symbols[i]);
+            // Setiap simbol memakai bar simbol itu sendiri: buy_hold entry di bar 0.
+            assert!(c.signal.entry_long[0], "c{i}");
+            assert!(!c.signal.entry_long[1..].iter().any(|x| *x), "c{i}");
+            // Tanpa PositionScore, skor default 1.0 untuk semua kandidat.
+            assert_eq!(c.position_score, 1.0);
+        }
     }
 }

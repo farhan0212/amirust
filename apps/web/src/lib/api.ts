@@ -9,6 +9,8 @@ import type {
   MonteCarloResult,
   Objective,
   ParamRange,
+  PortfolioConfig,
+  PortfolioResult,
   RunSummary,
   StrategyDescriptor,
   SymbolInfo,
@@ -78,6 +80,18 @@ export interface BacktestPayload {
 
 export const runBacktest = (payload: BacktestPayload) =>
   api<BacktestResult>('/backtest', { method: 'POST', body: JSON.stringify(payload) });
+
+export interface PortfolioBacktestPayload {
+  symbols: string[];
+  strategy: any;
+  config: any;
+  portfolio: PortfolioConfig;
+  start_date?: string | null;
+  end_date?: string | null;
+}
+
+export const runBacktestPortfolio = (payload: PortfolioBacktestPayload) =>
+  api<PortfolioResult>('/backtest-portfolio', { method: 'POST', body: JSON.stringify(payload) });
 
 export const getRuns = () => api<{ runs: RunSummary[] }>('/runs');
 
