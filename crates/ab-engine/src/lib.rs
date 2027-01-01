@@ -54,6 +54,10 @@ pub struct Trade {
     pub slippage: f64,
     pub bars_held: usize,
     pub exit_reason: String,
+    /// Kode alasan exit AmiBroker-compatible: 1 regular, 2 max loss, 3 profit target,
+    /// 4 trailing, 5 N-bar, 6 ruin. 0 = tidak diketahui (kompatibilitas data lama).
+    #[serde(default)]
+    pub exit_reason_code: u8,
     /// Simbol asal trade (diisi pada backtest portofolio; None = single-symbol).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub symbol: Option<String>,
@@ -123,6 +127,9 @@ pub struct BacktestResult {
     /// Statistik per simbol (hanya diisi pada backtest portofolio).
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub symbol_stats: Vec<SymbolStat>,
+    /// Jumlah kejadian ukuran trade dipotong oleh MaxTraded.
+    #[serde(default)]
+    pub max_traded_hits: u64,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -144,6 +151,8 @@ struct Pending {
     kind: PendingKind,
     hint_pct: Option<f64>,
     hint_amount: Option<f64>,
+    /// Jika Some, pending close ini adalah hasil stop ExitAtStop=2 (isi di open bar berikutnya).
+    stop_reason: Option<&'static str>,
 }
 
 #[derive(Clone, Debug)]
@@ -167,6 +176,14 @@ struct Sim<'a> {
     total_commission: f64,
     total_slippage: f64,
     allow_position_shrinking: bool,
+    max_traded_pct: Option<f64>,
+    max_traded_hits: u64,
+    settlement_delay_days: usize,
+    /// (settle_ts_ms, amount) hasil jual/cover yang belum settle.
+    unsettled_cash: Vec<(i64, f64)>,
+    early_exit_bars: usize,
+    early_exit_days: usize,
+    early_exit_fee_pct: f64,
 }
 
 impl<'a> Sim<'a> {
@@ -186,6 +203,44 @@ impl<'a> Sim<'a> {
 
     fn is_flat(&self) -> bool {
         self.position_qty == 0.0
+    }
+
+    fn settle_cash(&mut self, now_ts: i64) {
+        if self.unsettled_cash.is_empty() {
+            return;
+        }
+        let mut still = Vec::new();
+        for (settle_ts, amt) in self.unsettled_cash.drain(..) {
+            if now_ts >= settle_ts {
+                self.cash += amt;
+            } else {
+                still.push((settle_ts, amt));
+            }
+        }
+        self.unsettled_cash = still;
+    }
+
+    fn add_settleable_cash(&mut self, amount: f64, trade_ts: i64) {
+        if self.settlement_delay_days == 0 || amount <= 0.0 {
+            self.cash += amount;
+        } else {
+            let settle_ts = trade_ts + (self.settlement_delay_days as i64) * 86_400_000;
+            self.unsettled_cash.push((settle_ts, amount));
+        }
+    }
+
+    fn apply_max_traded(&mut self, qty: f64, fill_bar_volume: f64, lot: f64) -> f64 {
+        let Some(pct) = self.max_traded_pct else { return qty; };
+        if !(pct > 0.0) || !fill_bar_volume.is_finite() || fill_bar_volume <= 0.0 {
+            return qty;
+        }
+        let max_qty = ((fill_bar_volume * pct / 100.0) / lot).floor() * lot;
+        let max_qty = max_qty.max(0.0);
+        if qty > max_qty + 1e-9 {
+            self.max_traded_hits += 1;
+            return max_qty;
+        }
+        qty
     }
 
     /// Hitung kuantitas (dibulatkan ke lot) untuk membuka posisi.
@@ -253,6 +308,7 @@ impl<'a> Sim<'a> {
         bar_idx: usize,
         hint_pct: Option<f64>,
         hint_amount: Option<f64>,
+        fill_bar_volume: f64,
     ) {
         if !self.is_flat() {
             return;
@@ -263,7 +319,12 @@ impl<'a> Sim<'a> {
             _ => return,
         };
         let fill = self.fill_price(side, base);
-        let qty = self.calc_qty(fill, hint_pct, hint_amount);
+        let mut qty = self.calc_qty(fill, hint_pct, hint_amount);
+        if qty <= 0.0 || !qty.is_finite() {
+            return;
+        }
+        let lot = if self.inst.lot_size > 0 { self.inst.lot_size as f64 } else { 1.0 };
+        qty = self.apply_max_traded(qty, fill_bar_volume, lot);
         if qty <= 0.0 || !qty.is_finite() {
             return;
         }
@@ -276,7 +337,9 @@ impl<'a> Sim<'a> {
             }
             self.cash -= total;
         } else {
-            self.cash += fill * qty - fee;
+            // short: proceeds may be subject to settlement delay
+            let proceeds = fill * qty - fee;
+            self.add_settleable_cash(proceeds, ts);
         }
         self.position_qty = sign * qty;
         self.open = Some(OpenPos {
@@ -305,15 +368,27 @@ impl<'a> Sim<'a> {
         };
         let fill = self.fill_price(close_side, base);
         let qty = op.qty;
-        let fee = self.commission(close_side, fill, qty);
+        let mut fee = self.commission(close_side, fill, qty);
+        // Early exit fee: persen dari nilai exit, ditambahkan ke komisi.
+        let held_bars = bar_idx.saturating_sub(op.entry_index);
+        let held_days = ((ts - op.entry_ts) / 86_400_000).max(0) as usize;
+        let early = (self.early_exit_bars > 0 && held_bars < self.early_exit_bars)
+            || (self.early_exit_days > 0 && held_days < self.early_exit_days);
+        if early && self.early_exit_fee_pct > 0.0 {
+            let early_fee = fill * qty * self.early_exit_fee_pct / 100.0;
+            if early_fee.is_finite() && early_fee > 0.0 {
+                fee += early_fee;
+            }
+        }
         let slip_cost = (fill - base).abs() * qty;
         match op.side {
             Side::Buy => {
                 // jual posisi long
-                self.cash += fill * qty - fee;
+                let proceeds = fill * qty - fee;
+                self.add_settleable_cash(proceeds, ts);
             }
             Side::Sell => {
-                // tutup short (beli kembali)
+                // tutup short (beli kembali) - kas keluar sekarang
                 self.cash -= fill * qty + fee;
             }
         }
@@ -340,8 +415,9 @@ impl<'a> Sim<'a> {
             pnl_pct: finite(pnl_pct),
             commission: finite(commission),
             slippage: finite(op.entry_slippage + slip_cost),
-            bars_held: bar_idx.saturating_sub(op.entry_index),
+            bars_held: held_bars,
             exit_reason: reason.into(),
+            exit_reason_code: exit_reason_code(reason),
             symbol: None,
             leg_index: None,
             leg_count: None,
@@ -353,13 +429,14 @@ impl<'a> Sim<'a> {
         self.open = None;
     }
 
-    fn fill_pending(&mut self, p: Pending, base: f64, ts: i64, bar_idx: usize) {
+    fn fill_pending(&mut self, p: Pending, base: f64, ts: i64, bar_idx: usize, fill_bar_volume: f64) {
         match p.kind {
             PendingKind::OpenLong | PendingKind::OpenShort => {
-                self.open_position(p.kind, base, ts, bar_idx, p.hint_pct, p.hint_amount)
+                self.open_position(p.kind, base, ts, bar_idx, p.hint_pct, p.hint_amount, fill_bar_volume)
             }
             PendingKind::CloseLong | PendingKind::CloseShort => {
-                self.close_position(base, ts, bar_idx, "signal")
+                let reason = p.stop_reason.unwrap_or("signal");
+                self.close_position(base, ts, bar_idx, reason)
             }
         }
     }
@@ -370,6 +447,18 @@ fn finite(x: f64) -> f64 {
         x
     } else {
         0.0
+    }
+}
+
+pub(crate) fn exit_reason_code(reason: &str) -> u8 {
+    match reason {
+        "stop_loss" | "max_loss" => 2,
+        "take_profit" | "profit_target" => 3,
+        "trailing_stop" => 4,
+        "nbar_stop" => 5,
+        "ruin" | "ruin_stop" => 6,
+        // regular: signal, end_of_data, scale_out, rotation, dll.
+        _ => 1,
     }
 }
 
@@ -385,13 +474,19 @@ fn decide(sig: &SignalSet, t: usize, pos_qty: f64) -> Option<PendingKind> {
     } else if pos_qty > 0.0 {
         if sig.exit_long.get(t).copied().unwrap_or(false) {
             Some(PendingKind::CloseLong)
+        } else if sig.directives.reverse_signal_forces_exit && sig.entry_short.get(t).copied().unwrap_or(false) {
+            Some(PendingKind::CloseLong)
         } else {
             None
         }
-    } else if sig.exit_short.get(t).copied().unwrap_or(false) {
-        Some(PendingKind::CloseShort)
     } else {
-        None
+        if sig.exit_short.get(t).copied().unwrap_or(false) {
+            Some(PendingKind::CloseShort)
+        } else if sig.directives.reverse_signal_forces_exit && sig.entry_long.get(t).copied().unwrap_or(false) {
+            Some(PendingKind::CloseShort)
+        } else {
+            None
+        }
     }
 }
 
@@ -420,17 +515,26 @@ fn delay_index(kind: PendingKind) -> usize {
 
 /// Harga eksekusi per sisi dari formula (BuyPrice/SellPrice/ShortPrice/CoverPrice),
 /// fallback ke harga timing engine bila tidak diset/tidak valid di bar tsb.
-fn price_for_kind(sig: &SignalSet, kind: PendingKind, t: usize, fallback: f64) -> f64 {
+/// Jika `bound_bar` Some, harga kustom dijepit ke [Low,High] bar tsb (PriceBoundChecking).
+fn price_for_kind(sig: &SignalSet, kind: PendingKind, t: usize, fallback: f64, bound_bar: Option<&Bar>) -> f64 {
     let arr = match kind {
         PendingKind::OpenLong => &sig.buy_price,
         PendingKind::CloseLong => &sig.sell_price,
         PendingKind::OpenShort => &sig.short_price,
         PendingKind::CloseShort => &sig.cover_price,
     };
-    match arr.as_ref().and_then(|v| v.get(t).copied()) {
+    let raw = match arr.as_ref().and_then(|v| v.get(t).copied()) {
         Some(p) if p.is_finite() && p > 0.0 => p,
-        _ => fallback,
+        _ => return fallback,
+    };
+    if let Some(b) = bound_bar {
+        let lo = b.low;
+        let hi = b.high;
+        if lo.is_finite() && hi.is_finite() && lo > 0.0 && hi > 0.0 {
+            return raw.clamp(lo.min(hi), lo.max(hi));
+        }
     }
+    raw
 }
 
 /// State ratchet untuk satu trailing stop (satu slot per `StopSpec`).
@@ -492,7 +596,12 @@ impl RatchetBook {
                 let mut slot = RatchetSlot { extreme: entry, stop: None, active: false };
                 if spec.kind == StopKind::Trailing {
                     // Seed stop awal dari jarak yang sudah diketahui sebelum entry.
-                    if let Some(d) = prev_amount(spec, entry_index) {
+                    let d0 = if spec.volatile {
+                        prev_amount(spec, entry_index)
+                    } else {
+                        spec.amount.get(entry_index).copied().filter(|x| x.is_finite() && *x > 0.0)
+                    };
+                    if let Some(d) = d0 {
                         slot.stop = trailing_level(spec, side, entry, d);
                     }
                     let floor = spec.activation_floor.unwrap_or(0.0);
@@ -526,7 +635,11 @@ pub(crate) fn advance_ratchet(sig: &SignalSet, book: &mut RatchetBook, bars: &[B
                 }
             }
         }
-        let d = spec.amount.get(t).copied();
+        let d = if spec.volatile {
+            spec.amount.get(t).copied()
+        } else {
+            spec.amount.get(book.entry_index).copied()
+        };
         // Belum ada seed (mis. indikator warmup di bar entry) -> seed dari entry.
         if slot.stop.is_none() {
             if let Some(d) = d {
@@ -586,10 +699,78 @@ fn ensure_book(
     }
 }
 
+fn hold_blocks_exit(sig: &SignalSet, op: &OpenPos, t: usize, bar_ts: i64) -> bool {
+    if sig.directives.hold_min_bars > 0 {
+        let held = t.saturating_sub(op.entry_index);
+        if held < sig.directives.hold_min_bars {
+            return true;
+        }
+    }
+    if sig.directives.hold_min_days > 0 {
+        let days = ((bar_ts - op.entry_ts) / 86_400_000).max(0) as usize;
+        if days < sig.directives.hold_min_days {
+            return true;
+        }
+    }
+    false
+}
+
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct StopHit {
+    pub fill_price: f64,
+    pub reason: &'static str,
+    pub code: u8,
+    /// true = trigger intrabar tapi isi di open bar berikutnya (ExitAtStop=2).
+    pub defer_next_open: bool,
+    pub reentry_delay: usize,
+}
+
+fn stop_amount(spec: &StopSpec, t: usize, entry_index: usize) -> f64 {
+    let idx = if spec.volatile {
+        t
+    } else {
+        entry_index.min(spec.amount.len().saturating_sub(1))
+    };
+    spec.amount.get(idx).copied().unwrap_or(f64::NAN)
+}
+
+fn stop_valid(spec: &StopSpec, held: usize) -> bool {
+    if let Some(vf) = spec.valid_from {
+        if held < vf {
+            return false;
+        }
+    }
+    if let Some(vt) = spec.valid_to {
+        if held > vt {
+            return false;
+        }
+    }
+    true
+}
+
+fn activation_floor_reached(spec: &StopSpec, side: Side, entry: f64, bar: &Bar) -> bool {
+    let Some(floor) = spec.activation_floor else {
+        return true;
+    };
+    if floor <= 0.0 {
+        return true;
+    }
+    let favorable = match side {
+        Side::Buy => bar.high - entry,
+        Side::Sell => entry - bar.low,
+    };
+    let need = match spec.mode {
+        StopMode::Percent => entry * floor / 100.0,
+        StopMode::Point => floor,
+        StopMode::Bars => return true,
+    };
+    favorable >= need - 1e-12
+}
+
 /// Level harga stop pada bar `t` untuk stop tetap (loss/profit). `None` bila
 /// tidak aktif pada bar itu.
-fn stop_level(spec: &StopSpec, side: Side, entry: f64, _extreme: f64, t: usize) -> Option<f64> {
-    let amt = spec.amount.get(t).copied()?;
+fn stop_level(spec: &StopSpec, side: Side, entry: f64, _extreme: f64, t: usize, entry_index: usize) -> Option<f64> {
+    let amt = stop_amount(spec, t, entry_index);
     if !amt.is_finite() || amt <= 0.0 {
         return None;
     }
@@ -615,11 +796,25 @@ fn stop_level(spec: &StopSpec, side: Side, entry: f64, _extreme: f64, t: usize) 
     if raw.is_finite() && raw > 0.0 { Some(raw) } else { None }
 }
 
-/// Cek apakah harga stop tersentuh pada bar. Gap melewati level -> fill di open;
-/// selain itu fill tepat di level stop. `protective=true`: stop di bawah (long)
+/// Cek apakah harga stop tersentuh. `protective=true`: stop di bawah (long)
 /// atau di atas (short); `false`: target profit.
-fn check_exit(side: Side, protective: bool, level: f64, bar: &Bar) -> Option<f64> {
-    match (side, protective) {
+/// ExitAtStop: 0=cek close, isi close; 1=cek High/Low, isi level/gap open; 2=sama cek 1, defer next open.
+fn check_exit(side: Side, protective: bool, level: f64, bar: &Bar, exit_at_stop: u8) -> Option<(f64, bool)> {
+    if exit_at_stop == 0 {
+        let c = bar.close;
+        if !c.is_finite() {
+            return None;
+        }
+        let hit = match (side, protective) {
+            (Side::Buy, true) => c <= level,
+            (Side::Buy, false) => c >= level,
+            (Side::Sell, true) => c >= level,
+            (Side::Sell, false) => c <= level,
+        };
+        return if hit { Some((c, false)) } else { None };
+    }
+    let defer = exit_at_stop == 2;
+    let fill = match (side, protective) {
         (Side::Buy, true) => {
             if bar.open.is_finite() && bar.open <= level {
                 Some(bar.open)
@@ -656,95 +851,142 @@ fn check_exit(side: Side, protective: bool, level: f64, bar: &Bar) -> Option<f64
                 None
             }
         }
+    };
+    fill.map(|p| (p, defer))
+}
+
+fn code_to_kind(code: u8) -> Option<StopKind> {
+    match code {
+        2 => Some(StopKind::Loss),
+        3 => Some(StopKind::Profit),
+        4 => Some(StopKind::Trailing),
+        5 => Some(StopKind::NBar),
+        _ => None,
+    }
+}
+
+fn kind_reason_code(kind: StopKind) -> (u8, &'static str) {
+    match kind {
+        StopKind::Loss => (2, "stop_loss"),
+        StopKind::Profit => (3, "take_profit"),
+        StopKind::Trailing => (4, "trailing_stop"),
+        StopKind::NBar => (5, "nbar_stop"),
     }
 }
 
 /// Evaluasi semua stop aktif untuk posisi terbuka pada bar `t`.
-/// Urutan prioritas: stop protektif (loss/trailing; pilih level terketat yang
-/// tersentuh) -> target profit -> N-bar stop (exit di close).
+/// Urutan default: ruin(diluar) → loss → profit → trailing → N-bar,
+/// bisa diubah lewat SetStopPrecedence.
 pub(crate) fn evaluate_stops(
     sig: &SignalSet,
     op: &OpenPos,
     book: Option<&RatchetBook>,
     bars: &[Bar],
     t: usize,
-) -> Option<(f64, &'static str)> {
+) -> Option<StopHit> {
     let bar = bars.get(t)?;
+    let held = t.saturating_sub(op.entry_index);
 
-    let mut best: Option<(f64, f64, &'static str)> = None;
-    for (i, spec) in sig.directives.stops.iter().enumerate() {
-        let (level, is_trailing) = match spec.kind {
-            StopKind::Loss => {
-                let Some(level) = stop_level(spec, op.side, op.entry_price, op.entry_price, t) else {
-                    continue;
-                };
-                (level, false)
+    for &code in &sig.directives.stop_precedence {
+        let Some(kind) = code_to_kind(code) else { continue; };
+        match kind {
+            StopKind::Loss | StopKind::Trailing => {
+                let mut best: Option<(f64, StopHit)> = None;
+                for (i, spec) in sig.directives.stops.iter().enumerate() {
+                    if spec.kind != kind {
+                        continue;
+                    }
+                    if !stop_valid(spec, held) {
+                        continue;
+                    }
+                    if spec.activation_floor.unwrap_or(0.0) > 0.0 && !activation_floor_reached(spec, op.side, op.entry_price, bar) {
+                        // untuk trailing, aktivasi juga dikontrol state ratchet; untuk fixed stop cek di sini
+                        if spec.kind != StopKind::Trailing { continue; }
+                    }
+                    let (level, is_trailing) = match spec.kind {
+                        StopKind::Loss => {
+                            let Some(level) = stop_level(spec, op.side, op.entry_price, op.entry_price, t, op.entry_index) else {
+                                continue;
+                            };
+                            (level, false)
+                        }
+                        StopKind::Trailing => {
+                            let Some(book) = book.filter(|b| b.side == op.side) else { continue; };
+                            let Some(slot) = book.slots.get(i) else { continue; };
+                            if !slot.active { continue; }
+                            let Some(level) = slot.stop else { continue; };
+                            (level, true)
+                        }
+                        _ => continue,
+                    };
+                    let Some((base, defer)) = check_exit(op.side, true, level, bar, spec.exit_at_stop) else {
+                        continue;
+                    };
+                    let (rcode, reason) = if is_trailing { (4u8, "trailing_stop") } else { kind_reason_code(kind) };
+                    let hit = StopHit {
+                        fill_price: base,
+                        reason,
+                        code: rcode,
+                        defer_next_open: defer,
+                        reentry_delay: spec.reentry_delay,
+                    };
+                    let better = match &best {
+                        None => true,
+                        Some((bl, _)) => {
+                            let cmp = match op.side {
+                                Side::Buy => level.total_cmp(bl),
+                                Side::Sell => bl.total_cmp(&level),
+                            };
+                            cmp == std::cmp::Ordering::Greater
+                        }
+                    };
+                    if better { best = Some((level, hit)); }
+                }
+                if let Some((_, hit)) = best { return Some(hit); }
             }
-            StopKind::Trailing => {
-                // Level diambil dari state ratchet (sudah dihitung dari data t-1).
-                let Some(book) = book.filter(|b| b.side == op.side) else { continue };
-                let Some(level) = book.slots.get(i).and_then(|s| s.stop) else { continue };
-                (level, true)
+            StopKind::Profit => {
+                let mut bestp: Option<(f64, StopHit)> = None;
+                for spec in &sig.directives.stops {
+                    if spec.kind != StopKind::Profit { continue; }
+                    if !stop_valid(spec, held) { continue; }
+                    if spec.activation_floor.unwrap_or(0.0) > 0.0 && !activation_floor_reached(spec, op.side, op.entry_price, bar) {
+                        continue;
+                    }
+                    let Some(level) = stop_level(spec, op.side, op.entry_price, op.entry_price, t, op.entry_index) else { continue; };
+                    let Some((base, defer)) = check_exit(op.side, false, level, bar, spec.exit_at_stop) else { continue; };
+                    let hit = StopHit { fill_price: base, reason: "take_profit", code: 3, defer_next_open: defer, reentry_delay: spec.reentry_delay };
+                    let better = match &bestp {
+                        None => true,
+                        Some((bl, _)) => match op.side { Side::Buy => level < *bl, Side::Sell => level > *bl },
+                    };
+                    if better { bestp = Some((level, hit)); }
+                }
+                if let Some((_, hit)) = bestp { return Some(hit); }
             }
-            _ => continue,
-        };
-        let Some(base) = check_exit(op.side, true, level, bar) else {
-            continue;
-        };
-        let better = match &best {
-            None => true,
-            Some((bl, _, was_trailing)) => {
-                let cmp = match op.side {
-                    Side::Buy => level.total_cmp(bl),
-                    Side::Sell => bl.total_cmp(&level),
-                };
-                // Level sama: trailing diutamakan bila ratchet yang kena.
-                cmp == std::cmp::Ordering::Greater
-                    || (cmp == std::cmp::Ordering::Equal && is_trailing && *was_trailing != "trailing_stop")
-            }
-        };
-        if better {
-            let reason = if is_trailing { "trailing_stop" } else { "stop_loss" };
-            best = Some((level, base, reason));
-        }
-    }
-    if let Some((_, base, reason)) = best {
-        return Some((base, reason));
-    }
-
-    let mut bestp: Option<(f64, f64, &'static str)> = None;
-    for spec in &sig.directives.stops {
-        if spec.kind != StopKind::Profit {
-            continue;
-        }
-        let Some(level) = stop_level(spec, op.side, op.entry_price, op.entry_price, t) else {
-            continue;
-        };
-        let Some(base) = check_exit(op.side, false, level, bar) else {
-            continue;
-        };
-        let better = match &bestp {
-            None => true,
-            Some((bl, _, _)) => match op.side {
-                Side::Buy => level < *bl,
-                Side::Sell => level > *bl,
-            },
-        };
-        if better {
-            bestp = Some((level, base, "take_profit"));
-        }
-    }
-    if let Some((_, base, reason)) = bestp {
-        return Some((base, reason));
-    }
-
-    for spec in &sig.directives.stops {
-        if spec.kind == StopKind::NBar && spec.mode == StopMode::Bars {
-            let bars_n = spec.amount.get(t).copied().unwrap_or(f64::NAN);
-            if bars_n.is_finite() && bars_n >= 1.0 {
-                let held = t.saturating_sub(op.entry_index);
-                if held >= bars_n.round() as usize && bar.close.is_finite() && bar.close > 0.0 {
-                    return Some((bar.close, "nbar_stop"));
+            StopKind::NBar => {
+                for spec in &sig.directives.stops {
+                    if spec.kind != StopKind::NBar || spec.mode != StopMode::Bars { continue; }
+                    if !stop_valid(spec, held) { continue; }
+                    let bars_n = stop_amount(spec, t, op.entry_index);
+                    if bars_n.is_finite() && bars_n >= 1.0 {
+                        if held >= bars_n.round() as usize && bar.close.is_finite() && bar.close > 0.0 {
+                            let (fill, defer) = match spec.exit_at_stop {
+                                0 => (bar.close, false),
+                                2 => (bar.close, true), // akan diisi open bar berikutnya oleh caller (pakai flag)
+                                _ => (bar.close, false),
+                            };
+                            // NBar: plan tidak spesifik ExitAtStop-nya; default isi di close seperti sebelumnya.
+                            // ExitAtStop=2 -> defer ke next open.
+                            let _ = fill;
+                            return Some(StopHit {
+                                fill_price: bar.close,
+                                reason: "nbar_stop",
+                                code: 5,
+                                defer_next_open: spec.exit_at_stop == 2,
+                                reentry_delay: spec.reentry_delay,
+                            });
+                        }
+                    }
                 }
             }
         }
@@ -806,21 +1048,39 @@ pub fn run_backtest(
         total_commission: 0.0,
         total_slippage: 0.0,
         allow_position_shrinking,
+        max_traded_pct: sig.directives.max_traded_pct,
+        max_traded_hits: 0,
+        settlement_delay_days: sig.directives.settlement_delay_days,
+        unsettled_cash: Vec::new(),
+        early_exit_bars: sig.directives.early_exit_bars,
+        early_exit_days: sig.directives.early_exit_days,
+        early_exit_fee_pct: sig.directives.early_exit_fee_pct,
     };
 
     let mut equity_curve: Vec<EquityPoint> = Vec::with_capacity(n);
     let mut schedule: Vec<Vec<Pending>> = (0..n).map(|_| Vec::new()).collect();
     let mut book: Option<RatchetBook> = None;
+    let mut reentry_blocked_until: usize = 0;
 
     for t in 0..n {
         let bar = &bars[t];
+        // Settlement: dana jual yang sudah jatuh tempo menjadi tersedia.
+        sim.settle_cash(bar.ts);
         // A. Eksekusi order yang dijadwalkan tiba pada bar ini.
         let due = std::mem::take(&mut schedule[t]);
         for p in due {
             let fallback = if price_at_open { bar.open } else { bar.close };
-            let base = price_for_kind(&sig, p.kind, t, fallback);
+            let bound = if sig.directives.price_bound_checking { Some(bar) } else { None };
+            let base = price_for_kind(&sig, p.kind, t, fallback, bound);
             if base.is_finite() && base > 0.0 {
-                sim.fill_pending(p, base, bar.ts, t);
+                // AllowSameBarExit: blok close yang jatuh tempo di bar entry.
+                let is_close = matches!(p.kind, PendingKind::CloseLong | PendingKind::CloseShort);
+                let same_bar = sim.open.as_ref().map(|op| op.entry_index == t).unwrap_or(false);
+                if is_close && !sig.directives.allow_same_bar_exit && same_bar {
+                    // abaikan exit; (pending hilang) - perilaku konservatif
+                } else {
+                    sim.fill_pending(p, base, bar.ts, t, bar.volume);
+                }
             }
         }
         ensure_book(&sig, &mut book, sim.open.as_ref());
@@ -828,35 +1088,71 @@ pub fn run_backtest(
         // A2. Cek stop (ApplyStop) secara intraday pada bar ini, termasuk posisi
         //     yang baru dibuka di open bar ini.
         if let Some(op) = sim.open.clone() {
-            if let Some((base, reason)) = evaluate_stops(&sig, &op, book.as_ref(), bars, t) {
-                if base.is_finite() && base > 0.0 {
-                    sim.close_position(base, bar.ts, t, reason);
-                    ensure_book(&sig, &mut book, sim.open.as_ref());
+            let hold_block = hold_blocks_exit(&sig, &op, t, bar.ts);
+            let same_bar = op.entry_index == t;
+            let allow_exit_now = !hold_block && (sig.directives.allow_same_bar_exit || !same_bar);
+            if allow_exit_now {
+                if let Some(hit) = evaluate_stops(&sig, &op, book.as_ref(), bars, t) {
+                    if hit.defer_next_open {
+                        // ExitAtStop=2: isi di open bar berikutnya.
+                        let target = t + 1;
+                        if target < n {
+                            let kind = if op.side == Side::Buy { PendingKind::CloseLong } else { PendingKind::CloseShort };
+                            schedule[target].push(Pending {
+                                kind,
+                                hint_pct: None,
+                                hint_amount: None,
+                                stop_reason: Some(hit.reason),
+                            });
+                        } else {
+                            // Tidak ada bar berikutnya: fallback isi di close bar ini.
+                            let base = if hit.fill_price.is_finite() && hit.fill_price > 0.0 { hit.fill_price } else { bar.close };
+                            sim.close_position(base, bar.ts, t, hit.reason);
+                            ensure_book(&sig, &mut book, sim.open.as_ref());
+                        }
+                    } else if hit.fill_price.is_finite() && hit.fill_price > 0.0 {
+                        sim.close_position(hit.fill_price, bar.ts, t, hit.reason);
+                        ensure_book(&sig, &mut book, sim.open.as_ref());
+                    }
+                    if hit.reentry_delay > 0 {
+                        reentry_blocked_until = reentry_blocked_until.max(t + hit.reentry_delay + 1);
+                    }
                 }
             }
         }
 
         // B. Keputusan sinyal berdasarkan close bar t.
         if let Some(kind) = decide(&sig, t, sim.position_qty) {
-            let (pct, amt) = hint_at(&sig, t);
-            let delay = delays[delay_index(kind)];
-            if delay == 0 {
-                let skip_last = t + 1 >= n && eff_cfg.close_at_end && kind.is_open();
-                if !skip_last {
-                    let base = price_for_kind(&sig, kind, t, bar.close);
-                    if base.is_finite() && base > 0.0 {
-                        sim.fill_pending(
-                            Pending { kind, hint_pct: pct, hint_amount: amt },
-                            base,
-                            bar.ts,
-                            t,
-                        );
+            let blocked_entry = kind.is_open() && t < reentry_blocked_until;
+            let blocked_hold = if !kind.is_open() {
+                sim.open.as_ref().map(|op| hold_blocks_exit(&sig, op, t, bar.ts)).unwrap_or(false)
+            } else { false };
+            let blocked_same_bar = if !kind.is_open() {
+                !sig.directives.allow_same_bar_exit && sim.open.as_ref().map(|op| op.entry_index == t).unwrap_or(false)
+            } else { false };
+            if !blocked_entry && !blocked_hold && !blocked_same_bar {
+                let (pct, amt) = hint_at(&sig, t);
+                let delay = delays[delay_index(kind)];
+                if delay == 0 {
+                    let skip_last = t + 1 >= n && eff_cfg.close_at_end && kind.is_open();
+                    if !skip_last {
+                        let bound = if sig.directives.price_bound_checking { Some(bar) } else { None };
+                        let base = price_for_kind(&sig, kind, t, bar.close, bound);
+                        if base.is_finite() && base > 0.0 {
+                            sim.fill_pending(
+                                Pending { kind, hint_pct: pct, hint_amount: amt, stop_reason: None },
+                                base,
+                                bar.ts,
+                                t,
+                                bar.volume,
+                            );
+                        }
                     }
-                }
-            } else {
-                let target = t + delay;
-                if target < n {
-                    schedule[target].push(Pending { kind, hint_pct: pct, hint_amount: amt });
+                } else {
+                    let target = t + delay;
+                    if target < n {
+                        schedule[target].push(Pending { kind, hint_pct: pct, hint_amount: amt, stop_reason: None });
+                    }
                 }
             }
         }
@@ -865,7 +1161,22 @@ pub fn run_backtest(
         //     lalu ratchet dimajukan dengan data bar t untuk berlaku bar t+1.
         ensure_book(&sig, &mut book, sim.open.as_ref());
         if let Some(b) = book.as_mut() {
-            advance_ratchet(&sig, b, bars, t);
+            let hold = sim.open.as_ref().map(|op| hold_blocks_exit(&sig, op, t, bar.ts)).unwrap_or(false);
+            if !hold {
+                advance_ratchet(&sig, b, bars, t);
+            }
+        }
+
+        // Ruin stop: equity <= 0 => paksa keluar (kecuali DisableRuinStop).
+        if !sim.is_flat() && !sig.directives.disable_ruin_stop {
+            let eq_now = sim.cash + sim.position_qty * bar.close;
+            if eq_now <= 0.0 {
+                let base = if bar.close.is_finite() && bar.close > 0.0 { bar.close } else { 0.0 };
+                if base > 0.0 {
+                    sim.close_position(base, bar.ts, t, "ruin");
+                    ensure_book(&sig, &mut book, sim.open.as_ref());
+                }
+            }
         }
 
         // C. Force close di bar terakhir (opsional).
@@ -878,12 +1189,13 @@ pub fn run_backtest(
         }
 
         // D. Tandai ekuitas pada close bar t.
-        let equity = sim.cash + sim.position_qty * bar.close;
+        let unsettled: f64 = sim.unsettled_cash.iter().map(|(_,a)| *a).sum();
+        let equity = sim.cash + unsettled + sim.position_qty * bar.close;
         equity_curve.push(EquityPoint {
             ts: bar.ts,
             equity: finite(equity),
             drawdown: 0.0,
-            cash: finite(sim.cash),
+            cash: finite(sim.cash + unsettled),
             position: finite(sim.position_qty),
             close: bar.close,
             benchmark: None,
@@ -996,6 +1308,7 @@ pub fn run_backtest(
         yearly_returns,
         overlays,
         symbol_stats: Vec::new(),
+        max_traded_hits: sim.max_traded_hits,
     })
 }
 
@@ -1342,7 +1655,8 @@ mod tests {
             (108.0, 109.0, 100.0, 101.0), // gap di bawah 110 -> fill 108
             (101.0, 102.0, 100.0, 101.0),
         ]);
-        let code = "Buy = BarIndex() == 0; Sell = 0; ApplyStop(stopTypeTrailing, stopModePoint, 5, 0, 0, 0, 0, 0, 10);";
+        // Arg 4..9: ExitAtStop=1(default intrabar), volatile=0, reentry=0, validFrom=0, validTo=0, activationFloor=10.
+        let code = "Buy = BarIndex() == 0; Sell = 0; ApplyStop(stopTypeTrailing, stopModePoint, 5, 1, 0, 0, 0, 0, 10);";
         let mut cfg = no_cost_cfg();
         cfg.close_at_end = false;
         let res = run_f(code, &bars, &cfg);
@@ -1570,5 +1884,379 @@ mod tests {
             (fe - 111140668.71999572).abs() < 1e-3,
             "final equity baseline: {fe}"
         );
+    }
+
+    #[test]
+    fn exit_at_stop_0_checks_close_and_fills_close() {
+        // Entry open bar1=100, stop loss 10% => level 90.
+        // Bar2 close 92 > 90 (tidak kena). Bar3 close 88 <= 90 -> exit di close 88.
+        let bars = ohlc_bars(&[
+            (10.0, 10.0, 10.0, 10.0),
+            (100.0, 102.0, 99.0, 101.0),
+            (95.0, 96.0, 85.0, 92.0),  // low 85 tapi ExitAtStop=0 cek close 92 -> belum kena
+            (91.0, 92.0, 80.0, 88.0),  // close 88 <= 90 -> kena, isi di close 88
+            (88.0, 89.0, 87.0, 88.0),
+        ]);
+        let code = "Buy = BarIndex() == 0; Sell = 0; ApplyStop(stopTypeLoss, stopModePercent, 10, 0);";
+        let res = run_f(code, &bars, &no_cost_cfg());
+        assert_eq!(res.trades.len(), 1);
+        let tr = &res.trades[0];
+        assert_eq!(tr.exit_ts, bars[3].ts);
+        assert!((tr.exit_price - 88.0).abs() < 1e-9, "exit {}", tr.exit_price);
+        assert_eq!(tr.exit_reason, "stop_loss");
+        assert_eq!(tr.exit_reason_code, 2);
+    }
+
+    #[test]
+    fn exit_at_stop_2_fills_next_bar_open() {
+        // ExitAtStop=2: trigger intrabar bar2 (low 85 <= 90) tapi isi di open bar3 = 91.
+        let bars = ohlc_bars(&[
+            (10.0, 10.0, 10.0, 10.0),
+            (100.0, 102.0, 99.0, 101.0),
+            (95.0, 96.0, 85.0, 92.0),  // trigger intrabar
+            (91.0, 92.0, 80.0, 88.0),  // isi di open 91
+            (88.0, 89.0, 87.0, 88.0),
+        ]);
+        let code = "Buy = BarIndex() == 0; Sell = 0; ApplyStop(stopTypeLoss, stopModePercent, 10, 2);";
+        let res = run_f(code, &bars, &no_cost_cfg());
+        assert_eq!(res.trades.len(), 1);
+        let tr = &res.trades[0];
+        assert_eq!(tr.exit_ts, bars[3].ts);
+        assert!((tr.exit_price - 91.0).abs() < 1e-9, "exit {}", tr.exit_price);
+        assert_eq!(tr.exit_reason, "stop_loss");
+        assert_eq!(tr.exit_reason_code, 2);
+    }
+
+    #[test]
+    fn volatile_false_locks_amount_at_entry_bar() {
+        // d=10 di bar entry, lalu 50. Volatile=false => stop tetap 10% (level 90) meski d jadi 50.
+        let bars = ohlc_bars(&[
+            (10.0, 10.0, 10.0, 10.0),
+            (100.0, 102.0, 99.0, 101.0), // entry
+            (95.0, 96.0, 85.0, 92.0),    // low 85 <= 90 (locked) -> hit
+            (92.0, 93.0, 91.0, 92.0),
+        ]);
+        let code = "d = IIf(BarIndex() <= 1, 10, 50); Buy = BarIndex() == 0; Sell = 0; ApplyStop(stopTypeLoss, stopModePercent, d, 1, 0);";
+        let res = run_f(code, &bars, &no_cost_cfg());
+        assert_eq!(res.trades.len(), 1);
+        assert!((res.trades[0].exit_price - 90.0).abs() < 1e-9);
+        assert_eq!(res.trades[0].exit_reason_code, 2);
+
+        // Volatile=true (default) => amount bar2 = 50%, stop level 50, tidak kena.
+        let code2 = "d = IIf(BarIndex() <= 1, 10, 50); Buy = BarIndex() == 0; Sell = 0; ApplyStop(stopTypeLoss, stopModePercent, d, 1, 1);";
+        let res2 = run_f(code2, &bars, &no_cost_cfg());
+        assert_eq!(res2.trades.len(), 1);
+        assert_ne!(res2.trades[0].exit_reason, "stop_loss"); // ditutup end_of_data
+    }
+
+    #[test]
+    fn valid_from_to_limits_stop_to_bar_offset_range() {
+        // Entry bar1. validFrom=2, validTo=3 (bar held).
+        // Bar2 held=1 < 2 => stop diabaikan meski low kena.
+        // Bar3 held=2 => stop aktif, low 85 <= 90 => exit 90.
+        let bars = ohlc_bars(&[
+            (10.0, 10.0, 10.0, 10.0),
+            (100.0, 102.0, 99.0, 101.0),
+            (95.0, 96.0, 85.0, 92.0),  // held 1, diabaikan
+            (95.0, 96.0, 85.0, 92.0),  // held 2, kena
+            (92.0, 93.0, 91.0, 92.0),
+        ]);
+        let code = "Buy = BarIndex() == 0; Sell = 0; ApplyStop(stopTypeLoss, stopModePercent, 10, 1, 1, 0, 2, 3);";
+        let res = run_f(code, &bars, &no_cost_cfg());
+        assert_eq!(res.trades.len(), 1);
+        let tr = &res.trades[0];
+        assert_eq!(tr.exit_ts, bars[3].ts);
+        assert!((tr.exit_price - 90.0).abs() < 1e-9);
+        assert_eq!(tr.exit_reason_code, 2);
+    }
+
+    #[test]
+    fn activation_floor_applies_to_fixed_stop() {
+        // Entry 100, loss stop 5% (level 95), activationFloor 10 poin butuh high-entry >= 10.
+        // Bar2: high 108 (fav 8) < 10 => stop belum aktif walau low 90.
+        // Bar3: high 112 (fav 12) >= 10 => aktif, low 90 <= 95 => exit 95.
+        let bars = ohlc_bars(&[
+            (10.0, 10.0, 10.0, 10.0),
+            (100.0, 101.0, 99.0, 100.0), // entry
+            (100.0, 108.0, 90.0, 99.0),  // fav 8 < 10, stop belum aktif
+            (100.0, 112.0, 90.0, 99.0),  // fav 12 >= 10, aktif -> hit 95
+            (99.0, 100.0, 98.0, 99.0),
+        ]);
+        let code = "Buy = BarIndex() == 0; Sell = 0; ApplyStop(stopTypeLoss, stopModePercent, 5, 1, 1, 0, 0, 0, 10);";
+        let mut cfg = no_cost_cfg();
+        cfg.close_at_end = false;
+        let res = run_f(code, &bars, &cfg);
+        assert_eq!(res.trades.len(), 1);
+        let tr = &res.trades[0];
+        assert_eq!(tr.exit_ts, bars[3].ts);
+        assert!((tr.exit_price - 95.0).abs() < 1e-9);
+        assert_eq!(tr.exit_reason_code, 2);
+    }
+
+    #[test]
+    fn reentry_delay_blocks_entries_after_stop_hit() {
+        // Stop hit di bar2. reentryDelay=2 => bar3,bar4 diblok, bar5 boleh entry.
+        let bars = ohlc_bars(&[
+            (10.0, 10.0, 10.0, 10.0),   // 0
+            (100.0, 102.0, 99.0, 101.0),// 1 entry
+            (95.0, 96.0, 85.0, 92.0),   // 2 stop hit
+            (100.0, 101.0, 99.0, 100.0),// 3 sinyal buy tapi diblok
+            (100.0, 101.0, 99.0, 100.0),// 4 diblok
+            (100.0, 101.0, 99.0, 100.0),// 5 boleh entry
+            (101.0, 102.0, 100.0, 101.0),
+        ]);
+        // Buy sinyal selalu true mulai bar0, tapi entry diblok setelah stop.
+        let code = "Buy = 1; Sell = 0; ApplyStop(stopTypeLoss, stopModePercent, 10, 1, 1, 2);";
+        let res = run_f(code, &bars, &no_cost_cfg());
+        assert!(res.trades.len() >= 2, "trades={}", res.trades.len());
+        // Trade pertama exit di bar2 karena stop.
+        assert_eq!(res.trades[0].exit_reason_code, 2);
+        assert_eq!(res.trades[0].exit_ts, bars[2].ts);
+        // Trade kedua entry harus setelah delay (tidak di bar3/4). Entry di bar6 open (sinyal bar5 delay 1).
+        assert!(res.trades[1].entry_ts >= bars[5].ts, "entry_ts={} bars5={}", res.trades[1].entry_ts, bars[5].ts);
+    }
+
+    #[test]
+    fn stop_precedence_changes_which_stop_wins_same_bar() {
+        // Entry 100. Profit 10% => 110. Loss 10% => 90.
+        // Bar2: high 115 (profit kena) dan low 85 (loss kena) sama-sama.
+        let bars = ohlc_bars(&[
+            (10.0, 10.0, 10.0, 10.0),
+            (100.0, 102.0, 99.0, 101.0), // entry 100
+            (100.0, 115.0, 85.0, 100.0), // keduanya kena
+            (100.0, 101.0, 99.0, 100.0),
+        ]);
+        // Default precedence: loss sebelum profit => stop_loss
+        let code_default = "Buy = BarIndex() == 0; Sell = 0; ApplyStop(stopTypeLoss, stopModePercent, 10); ApplyStop(stopTypeProfit, stopModePercent, 10);";
+        let res = run_f(code_default, &bars, &no_cost_cfg());
+        assert_eq!(res.trades.len(), 1);
+        assert_eq!(res.trades[0].exit_reason, "stop_loss");
+        assert_eq!(res.trades[0].exit_reason_code, 2);
+        assert!((res.trades[0].exit_price - 90.0).abs() < 1e-9);
+
+        // Ubah precedence: profit sebelum loss => take_profit
+        let code_profit_first = "SetStopPrecedence(1, 0, 2, 3); Buy = BarIndex() == 0; Sell = 0; ApplyStop(stopTypeLoss, stopModePercent, 10); ApplyStop(stopTypeProfit, stopModePercent, 10);";
+        let res2 = run_f(code_profit_first, &bars, &no_cost_cfg());
+        assert_eq!(res2.trades.len(), 1);
+        assert_eq!(res2.trades[0].exit_reason, "take_profit");
+        assert_eq!(res2.trades[0].exit_reason_code, 3);
+        assert!((res2.trades[0].exit_price - 110.0).abs() < 1e-9);
+    }
+
+    #[test]
+    fn price_bound_checking_clamps_custom_price() {
+        let bars = ohlc_bars(&[
+            (100.0, 105.0, 95.0, 100.0),
+            (100.0, 105.0, 95.0, 100.0),
+            (100.0, 105.0, 95.0, 100.0),
+        ]);
+        let code = r#"
+Buy = BarIndex() == 0;
+Sell = BarIndex() == 2;
+BuyPrice = 200;
+SetOption("PriceBoundChecking", 1);
+"#;
+        let res = run_f(code, &bars, &no_cost_cfg());
+        assert_eq!(res.trades.len(), 1);
+        assert!((res.trades[0].entry_price - 105.0).abs() < 1e-9, "entry={}", res.trades[0].entry_price);
+    }
+
+    #[test]
+    fn price_bound_checking_default_keeps_custom_price() {
+        let bars = ohlc_bars(&[
+            (100.0, 105.0, 95.0, 100.0),
+            (100.0, 105.0, 95.0, 100.0),
+            (100.0, 105.0, 95.0, 100.0),
+        ]);
+        let code = r#"
+Buy = BarIndex() == 0;
+Sell = BarIndex() == 2;
+BuyPrice = 200;
+"#;
+        let res = run_f(code, &bars, &no_cost_cfg());
+        assert_eq!(res.trades.len(), 1);
+        assert!((res.trades[0].entry_price - 200.0).abs() < 1e-9, "entry={}", res.trades[0].entry_price);
+    }
+
+    #[test]
+    fn allow_same_bar_exit_false_blocks_stop_on_entry_bar() {
+        // Entry di bar1 (delay 0). Stop loss 1% terkena di bar1 juga (low jauh di bawah).
+        // Dengan AllowSameBarExit default (true) stop boleh keluar di bar yang sama.
+        // Dengan false, stop di bar entry diblok.
+        let bars = ohlc_bars(&[
+            (10.0, 10.0, 10.0, 10.0),
+            (100.0, 101.0, 80.0, 100.0), // entry bar, low memicu stop
+            (100.0, 101.0, 99.0, 100.0),
+            (100.0, 101.0, 99.0, 100.0),
+        ]);
+        let default_code = "Buy = BarIndex() == 0; Sell = 0; ApplyStop(stopTypeLoss, stopModePercent, 1);";
+        let r = run_f(default_code, &bars, &no_cost_cfg());
+        assert_eq!(r.trades.len(), 1);
+        assert_eq!(r.trades[0].entry_ts, bars[1].ts);
+        assert_eq!(r.trades[0].exit_ts, bars[1].ts, "default harus boleh same-bar exit");
+
+        let blocked = r#"
+SetOption("AllowSameBarExit", 0);
+Buy = BarIndex() == 0;
+Sell = 0;
+ApplyStop(stopTypeLoss, stopModePercent, 1);
+"#;
+        let r2 = run_f(blocked, &bars, &no_cost_cfg());
+        assert_eq!(r2.trades.len(), 1);
+        assert!(r2.trades[0].exit_ts > bars[1].ts, "same-bar exit harus diblok; exit_ts={}", r2.trades[0].exit_ts);
+    }
+
+    #[test]
+    fn hold_min_bars_blocks_signal_exit() {
+        let bars = ohlc_bars(&[
+            (10.0, 10.0, 10.0, 10.0),
+            (100.0, 101.0, 99.0, 100.0), // entry
+            (101.0, 102.0, 100.0, 101.0), // exit signal tapi masih hold
+            (102.0, 103.0, 101.0, 102.0), // exit signal, hold selesai
+            (103.0, 104.0, 102.0, 103.0),
+        ]);
+        let code = r#"
+Buy = BarIndex() == 0;
+Sell = BarIndex() >= 1;
+SetOption("HoldMinBars", 2);
+"#;
+        let r = run_f(code, &bars, &no_cost_cfg());
+        assert_eq!(r.trades.len(), 1);
+        // entry di bar1, hold 2 bar => boleh exit mulai bar3
+        assert_eq!(r.trades[0].entry_ts, bars[1].ts);
+        assert!(r.trades[0].exit_ts >= bars[3].ts, "exit terlalu cepat: {}", r.trades[0].exit_ts);
+    }
+
+    #[test]
+    fn reverse_signal_forces_exit_when_enabled() {
+        let bars = ohlc_bars(&[
+            (10.0, 10.0, 10.0, 10.0),
+            (100.0, 101.0, 99.0, 100.0),
+            (101.0, 102.0, 100.0, 101.0),
+            (102.0, 103.0, 101.0, 102.0),
+        ]);
+        // Tanpa opsi: short signal tidak menutup long (karena engine single-symbol long-only sederhana?).
+        let code_off = r#"
+Buy = BarIndex() == 0;
+Sell = 0;
+Short = BarIndex() == 1;
+Cover = 0;
+"#;
+        let r0 = run_f(code_off, &bars, &no_cost_cfg());
+        // default (false) - long tetap terbuka sampai end
+        assert_eq!(r0.trades.len(), 1);
+        assert_eq!(r0.trades[0].exit_reason, "end_of_data");
+
+        let code_on = r#"
+SetOption("ReverseSignalForcesExit", 1);
+Buy = BarIndex() == 0;
+Sell = 0;
+Short = BarIndex() == 1;
+Cover = 0;
+"#;
+        let r1 = run_f(code_on, &bars, &no_cost_cfg());
+        assert_eq!(r1.trades.len(), 1);
+        assert_eq!(r1.trades[0].exit_reason, "signal");
+        assert!(r1.trades[0].exit_ts <= bars[2].ts);
+    }
+
+    #[test]
+    fn max_traded_caps_quantity_by_volume() {
+        let mut bars = ohlc_bars(&[
+            (100.0, 105.0, 95.0, 100.0),
+            (100.0, 105.0, 95.0, 100.0),
+            (100.0, 105.0, 95.0, 100.0),
+        ]);
+        // volume bar1 = 1000 lembar, MaxTraded=10% => maks 100 lembar.
+        for b in &mut bars { b.volume = 1000.0; }
+        let code = r#"
+SetOption("MaxTraded", 10);
+SetOption("InitialEquity", 1000000);
+Buy = BarIndex() == 0;
+Sell = BarIndex() == 2;
+"#;
+        let r = run_f(code, &bars, &no_cost_cfg());
+        assert_eq!(r.trades.len(), 1);
+        assert!((r.trades[0].qty - 100.0).abs() < 1e-9, "qty={}", r.trades[0].qty);
+        assert_eq!(r.max_traded_hits, 1);
+    }
+
+    #[test]
+    fn early_exit_fee_added_to_commission() {
+        let bars = ohlc_bars(&[
+            (10.0, 10.0, 10.0, 10.0),
+            (100.0, 101.0, 99.0, 100.0), // entry
+            (100.0, 101.0, 99.0, 100.0), // exit cepat (held 1 bar)
+            (100.0, 101.0, 99.0, 100.0),
+        ]);
+        let code = r#"
+SetOption("EarlyExitBars", 5);
+SetOption("EarlyExitFee", 2);
+Buy = BarIndex() == 0;
+Sell = BarIndex() == 1;
+"#;
+        let r = run_f(code, &bars, &no_cost_cfg());
+        assert_eq!(r.trades.len(), 1);
+        // exit value 100*qty, fee 2% = 2 per share * qty
+        let expected_fee = 100.0 * r.trades[0].qty * 0.02;
+        assert!((r.trades[0].commission - expected_fee).abs() < 1e-6, "comm={} expected={}", r.trades[0].commission, expected_fee);
+    }
+
+    #[test]
+    fn settlement_delay_blocks_reentry_until_settled() {
+        // Lot 1 supaya kas pas-pasan mudah diuji.
+        // Day0 buy, Day1 sell (proceeds settle +2 hari kalender => Day3).
+        // Day2 buy harus gagal (belum settle). Day4 buy boleh.
+        let bars = ohlc_bars(&[
+            (100.0, 101.0, 99.0, 100.0), // d0
+            (100.0, 101.0, 99.0, 100.0), // d1
+            (100.0, 101.0, 99.0, 100.0), // d2
+            (100.0, 101.0, 99.0, 100.0), // d3
+            (100.0, 101.0, 99.0, 100.0), // d4
+            (100.0, 101.0, 99.0, 100.0), // d5
+        ]);
+        let code = r#"
+SetOption("SettlementDelay", 2);
+SetOption("InitialEquity", 1000);
+SetOption("RoundLotSize", 1);
+SetOption("AllowPositionShrinking", 0);
+PositionSize = -100;
+Buy = BarIndex() == 0 OR BarIndex() == 2 OR BarIndex() == 4;
+Sell = BarIndex() == 1;
+"#;
+        let r = run_f(code, &bars, &no_cost_cfg());
+        // trade1: buy d0 sell d1. reentry d2 gagal (belum settle). d4 bisa.
+        assert!(r.trades.len() >= 1, "trades={:?}", r.trades.iter().map(|t|(t.entry_ts,t.exit_ts,t.exit_reason.clone())).collect::<Vec<_>>());
+        // pastikan tidak ada entry di d2 (bar index 2)
+        let has_entry_d2 = r.trades.iter().any(|t| t.entry_ts == bars[2].ts);
+        assert!(!has_entry_d2, "tidak boleh entry saat kas belum settle: {:?}", r.trades.iter().map(|t|(t.entry_ts,t.exit_ts)).collect::<Vec<_>>());
+    }
+
+    #[test]
+    fn disable_ruin_stop_prevents_forced_ruin_exit() {
+        // Price collapses to near-zero making equity <= 0.
+        let bars = ohlc_bars(&[
+            (10.0, 10.0, 10.0, 10.0),
+            (100.0, 101.0, 99.0, 100.0), // entry
+            (1.0, 1.0, 0.5, 0.5),       // collapse
+            (1.0, 1.0, 0.5, 0.5),
+        ]);
+        let code_default = r#"
+Buy = BarIndex() == 0;
+Sell = 0;
+"#;
+        let r = run_f(code_default, &bars, &no_cost_cfg());
+        // default ruin stop may trigger
+        assert_eq!(r.trades.len(), 1);
+
+        let code_disabled = r#"
+SetOption("DisableRuinStop", 1);
+Buy = BarIndex() == 0;
+Sell = 0;
+"#;
+        let r2 = run_f(code_disabled, &bars, &no_cost_cfg());
+        assert_eq!(r2.trades.len(), 1);
+        // with ruin disabled, should exit by end_of_data (not ruin)
+        assert_eq!(r2.trades[0].exit_reason, "end_of_data");
     }
 }

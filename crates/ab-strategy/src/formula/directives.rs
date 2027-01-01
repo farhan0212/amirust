@@ -88,7 +88,7 @@ pub fn handle_directive(
                         .options
                         .insert(key, OptionValue::Num(if x != 0.0 { 1.0 } else { 0.0 }));
                 }
-                "ACTIVATESTOPSIMMEDIATELY" => {
+                                "ACTIVATESTOPSIMMEDIATELY" => {
                     if x == 0.0 {
                         return Err(err(
                             args[1].line,
@@ -98,12 +98,49 @@ pub fn handle_directive(
                     }
                     vm.directives.options.insert(key, OptionValue::Num(1.0));
                 }
+                "PRICEBOUNDCHECKING" | "ALLOWSAMEBAREXIT" | "REVERSESIGNALFORCESEXIT"
+                | "DISABLERUINSTOP" => {
+                    vm.directives
+                        .options
+                        .insert(key, OptionValue::Num(if x != 0.0 { 1.0 } else { 0.0 }));
+                }
+                "HOLDMINBARS" | "HOLDMINDAYS" | "SETTLEMENTDELAY" | "EARLYEXITBARS" | "EARLYEXITDAYS" => {
+                    let r = x.round();
+                    if !x.is_finite() || (r - x).abs() > 1e-9 || r < 0.0 || r > 1_000_000.0 {
+                        return Err(err(
+                            args[1].line,
+                            args[1].col,
+                            format!("SetOption(\"{name}\"): nilai harus bilangan bulat 0..1000000"),
+                        ));
+                    }
+                    vm.directives.options.insert(key, OptionValue::Num(r));
+                }
+                "MAXTRADED" => {
+                    if !x.is_finite() || x < 0.0 || x > 100.0 {
+                        return Err(err(
+                            args[1].line,
+                            args[1].col,
+                            "SetOption(\"MaxTraded\"): nilai harus 0..100 (persen volume bar)",
+                        ));
+                    }
+                    vm.directives.options.insert(key, OptionValue::Num(x));
+                }
+                "EARLYEXITFEE" => {
+                    if !x.is_finite() || x < 0.0 || x > 100.0 {
+                        return Err(err(
+                            args[1].line,
+                            args[1].col,
+                            "SetOption(\"EarlyExitFee\"): nilai harus 0..100 (persen)",
+                        ));
+                    }
+                    vm.directives.options.insert(key, OptionValue::Num(x));
+                }
                 other => {
                     return Err(err(
                         args[0].line,
                         args[0].col,
                         format!(
-                            "SetOption tidak didukung: \"{other}\". Opsi yang didukung: InitialEquity, RoundLotSize, MaxOpenPositions, AllowPositionShrinking, ActivateStopsImmediately"
+                            "SetOption tidak didukung: \"{other}\". Opsi yang didukung: InitialEquity, RoundLotSize, MaxOpenPositions, AllowPositionShrinking, ActivateStopsImmediately, PriceBoundChecking, AllowSameBarExit, ReverseSignalForcesExit, HoldMinBars, HoldMinDays, MaxTraded, SettlementDelay, EarlyExitBars, EarlyExitDays, EarlyExitFee, DisableRuinStop"
                         ),
                     ));
                 }
@@ -141,19 +178,127 @@ pub fn handle_directive(
             vm.directives.trade_delays = Some(out);
             Ok(Some(Value::Scalar(1.0)))
         }
+        "SETSTOPPRECEDENCE" => {
+            if args.len() != 4 && args.len() != 5 {
+                return Err(err(
+                    line,
+                    col,
+                    format!(
+                        "SetStopPrecedence butuh 4 argumen (loss, profit, trailing, nbar) atau 5 (+ruin), diberikan {}",
+                        args.len()
+                    ),
+                ));
+            }
+            // Terima kode alasan (2..6) atau kode tipe stop AmiBroker (0..3, 4=ruin).
+            let mut out: [u8; 5] = crate::DEFAULT_STOP_PRECEDENCE;
+            let mut seen = [false; 7];
+            let mut n = 0usize;
+            let parse_one = |x: f64| -> Option<u8> {
+                let r = x.round() as i64;
+                if (x - x.round()).abs() > 1e-9 { return None; }
+                match r {
+                    0 => Some(2), // stopTypeLoss
+                    1 => Some(3), // stopTypeProfit
+                    2 => Some(4), // stopTypeTrailing
+                    3 => Some(5), // stopTypeNBar
+                    4 | 6 => Some(6), // ruin
+                    2..=5 => Some(r as u8),
+                    _ => None,
+                }
+            };
+            for (i, a) in args.iter().enumerate() {
+                let x = scalar_arg(vm, a, "precedence", "SetStopPrecedence")?;
+                let code = parse_one(x).ok_or_else(|| {
+                    err(a.line, a.col, "SetStopPrecedence: nilai harus kode stop 0..4 atau kode alasan 2..6")
+                })?;
+                if seen[code as usize] {
+                    return Err(err(a.line, a.col, "SetStopPrecedence: nilai duplikat"));
+                }
+                seen[code as usize] = true;
+                out[n] = code;
+                n += 1;
+            }
+            // Jika 4 argumen, sisipkan ruin (6) di depan (default paling prioritas).
+            if n == 4 {
+                // geser ke kanan dan taruh ruin di depan
+                let mut full = [6u8, 0, 0, 0, 0];
+                full[1..5].copy_from_slice(&out[0..4]);
+                out = full;
+            }
+            // Pastikan semua kode 2..6 ada.
+            let mut has = [false; 7];
+            for c in out { has[c as usize] = true; }
+            for c in 2u8..=6 {
+                if !has[c as usize] {
+                    return Err(err(line, col, "SetStopPrecedence: harus memuat semua stop (loss/profit/trailing/nbar/ruin)"));
+                }
+            }
+            vm.directives.stop_precedence = out;
+            Ok(Some(Value::Scalar(1.0)))
+        }
         "APPLYSTOP" => {
             if !(3..=9).contains(&args.len()) {
                 return Err(err(
                     line,
                     col,
                     format!(
-                        "ApplyStop butuh 3..9 argumen: (stopType, stopMode, amount[, exitAtStop, volatile, Function, validFrom, validTo, activationFloor]), diberikan {}",
+                        "ApplyStop butuh 3..9 argumen: (stopType, stopMode, amount[, exitAtStop, volatile, reentryDelay, validFrom, validTo, activationFloor]), diberikan {}",
                         args.len()
                     ),
                 ));
             }
-            // Argumen ke-9: ActivationFloor (opsional). Argumen 4..8 masih diterima
-            // untuk kompatibilitas formula AmiBroker dan belum dipakai engine.
+            let exit_at_stop = if args.len() >= 4 {
+                let v = scalar_arg(vm, &args[3], "exitAtStop", "ApplyStop")?;
+                let r = v.round() as i64;
+                if (v - v.round()).abs() > 1e-9 || !(0..=2).contains(&r) {
+                    return Err(err(args[3].line, args[3].col, "ApplyStop: exitAtStop harus 0, 1, atau 2"));
+                }
+                r as u8
+            } else {
+                1
+            };
+            let volatile = if args.len() >= 5 {
+                scalar_arg(vm, &args[4], "volatile", "ApplyStop")? != 0.0
+            } else {
+                true
+            };
+            let reentry_delay = if args.len() >= 6 {
+                let v = scalar_arg(vm, &args[5], "reentryDelay", "ApplyStop")?;
+                let r = v.round();
+                if (v - r).abs() > 1e-9 || r < 0.0 || r > 10_000.0 {
+                    return Err(err(args[5].line, args[5].col, "ApplyStop: reentryDelay harus bilangan bulat 0..10000"));
+                }
+                r as usize
+            } else {
+                0
+            };
+            let valid_from = if args.len() >= 7 {
+                let v = scalar_arg(vm, &args[6], "validFrom", "ApplyStop")?;
+                let r = v.round();
+                if (v - r).abs() > 1e-9 || r < 0.0 || r > 10_000.0 {
+                    return Err(err(args[6].line, args[6].col, "ApplyStop: validFrom harus bilangan bulat 0..10000 (bar)"));
+                }
+                let rr = r as usize;
+                if rr == 0 { None } else { Some(rr) }
+            } else {
+                None
+            };
+            let valid_to = if args.len() >= 8 {
+                let v = scalar_arg(vm, &args[7], "validTo", "ApplyStop")?;
+                let r = v.round();
+                if (v - r).abs() > 1e-9 || r < 0.0 || r > 10_000.0 {
+                    return Err(err(args[7].line, args[7].col, "ApplyStop: validTo harus bilangan bulat 0..10000 (bar)"));
+                }
+                let rr = r as usize;
+                if rr == 0 { None } else { Some(rr) }
+            } else {
+                None
+            };
+            if let (Some(vf), Some(vt)) = (valid_from, valid_to) {
+                if vf > vt {
+                    return Err(err(args[6].line, args[6].col, "ApplyStop: validFrom tidak boleh lebih besar dari validTo"));
+                }
+            }
             let activation_floor = if args.len() >= 9 {
                 let f = scalar_arg(vm, &args[8], "activationFloor", "ApplyStop")?;
                 if !f.is_finite() || f < 0.0 {
@@ -199,9 +344,7 @@ pub fn handle_directive(
             let amount = as_series(&amount_v, vm.n);
             let is_nbar = st == 3.0;
             if is_nbar {
-                // NBar: mode apa pun selain disable = jumlah bar; normalisasi ke mode 3.
                 for (i, x) in amount.iter().enumerate() {
-                    // NaN = stop nonaktif pada bar tersebut (mis. hasil IIf/indikator warmup).
                     if x.is_nan() {
                         continue;
                     }
@@ -219,6 +362,11 @@ pub fn handle_directive(
                     mode: 3.0,
                     amount: (*amount).clone(),
                     activation_floor,
+                    exit_at_stop,
+                    volatile,
+                    reentry_delay,
+                    valid_from,
+                    valid_to,
                 });
                 return Ok(Some(Value::Scalar(1.0)));
             }
@@ -230,7 +378,6 @@ pub fn handle_directive(
                 ));
             }
             for (i, x) in amount.iter().enumerate() {
-                // NaN atau 0 = stop nonaktif pada bar tersebut (mis. warmup indikator).
                 if x.is_nan() || *x == 0.0 {
                     continue;
                 }
@@ -255,6 +402,11 @@ pub fn handle_directive(
                 mode: mr,
                 amount: (*amount).clone(),
                 activation_floor,
+                exit_at_stop,
+                volatile,
+                reentry_delay,
+                valid_from,
+                valid_to,
             });
             Ok(Some(Value::Scalar(1.0)))
         }

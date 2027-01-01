@@ -30,14 +30,32 @@ pub struct StopDirective {
     pub mode: f64,
     pub amount: Vec<f64>,
     pub activation_floor: Option<f64>,
+    pub exit_at_stop: u8,
+    pub volatile: bool,
+    pub reentry_delay: usize,
+    pub valid_from: Option<usize>,
+    pub valid_to: Option<usize>,
 }
 
-#[derive(Clone, Debug, Default)]
+#[derive(Clone, Debug)]
 pub struct Directives {
     /// SetOption: nama (uppercase) -> nilai numerik/string.
     pub options: BTreeMap<String, OptionValue>,
     pub trade_delays: Option<[i64; 4]>,
     pub stops: Vec<StopDirective>,
+    /// Urutan evaluasi stop (kode alasan). Default = crate::DEFAULT_STOP_PRECEDENCE.
+    pub stop_precedence: [u8; 5],
+}
+
+impl Default for Directives {
+    fn default() -> Self {
+        Self {
+            options: BTreeMap::new(),
+            trade_delays: None,
+            stops: Vec::new(),
+            stop_precedence: crate::DEFAULT_STOP_PRECEDENCE,
+        }
+    }
 }
 
 #[derive(Clone, Debug)]
@@ -822,6 +840,39 @@ impl<'a> Vm<'a> {
             if let Some(OptionValue::Num(x)) = self.directives.options.get("ALLOWPOSITIONSHRINKING") {
                 dirs.allow_position_shrinking = Some(*x != 0.0);
             }
+            if let Some(OptionValue::Num(x)) = self.directives.options.get("PRICEBOUNDCHECKING") {
+                dirs.price_bound_checking = *x != 0.0;
+            }
+            if let Some(OptionValue::Num(x)) = self.directives.options.get("ALLOWSAMEBAREXIT") {
+                dirs.allow_same_bar_exit = *x != 0.0;
+            }
+            if let Some(OptionValue::Num(x)) = self.directives.options.get("REVERSESIGNALFORCESEXIT") {
+                dirs.reverse_signal_forces_exit = *x != 0.0;
+            }
+            if let Some(OptionValue::Num(x)) = self.directives.options.get("HOLDMINBARS") {
+                dirs.hold_min_bars = x.round().max(0.0) as usize;
+            }
+            if let Some(OptionValue::Num(x)) = self.directives.options.get("HOLDMINDAYS") {
+                dirs.hold_min_days = x.round().max(0.0) as usize;
+            }
+            if let Some(OptionValue::Num(x)) = self.directives.options.get("MAXTRADED") {
+                dirs.max_traded_pct = if *x > 0.0 { Some(*x) } else { None };
+            }
+            if let Some(OptionValue::Num(x)) = self.directives.options.get("SETTLEMENTDELAY") {
+                dirs.settlement_delay_days = x.round().max(0.0) as usize;
+            }
+            if let Some(OptionValue::Num(x)) = self.directives.options.get("EARLYEXITBARS") {
+                dirs.early_exit_bars = x.round().max(0.0) as usize;
+            }
+            if let Some(OptionValue::Num(x)) = self.directives.options.get("EARLYEXITDAYS") {
+                dirs.early_exit_days = x.round().max(0.0) as usize;
+            }
+            if let Some(OptionValue::Num(x)) = self.directives.options.get("EARLYEXITFEE") {
+                dirs.early_exit_fee_pct = (*x).max(0.0);
+            }
+            if let Some(OptionValue::Num(x)) = self.directives.options.get("DISABLERUINSTOP") {
+                dirs.disable_ruin_stop = *x != 0.0;
+            }
             for sd in &self.directives.stops {
                 let kind = match sd.stop_type.round() as i32 {
                     0 => crate::StopKind::Loss,
@@ -841,8 +892,14 @@ impl<'a> Vm<'a> {
                     mode,
                     amount: sd.amount.clone(),
                     activation_floor: sd.activation_floor,
+                    exit_at_stop: sd.exit_at_stop,
+                    volatile: sd.volatile,
+                    reentry_delay: sd.reentry_delay,
+                    valid_from: sd.valid_from,
+                    valid_to: sd.valid_to,
                 });
             }
+            dirs.stop_precedence = self.directives.stop_precedence;
             sig.directives = dirs;
         }
         if let Some(ps) = find("POSITIONSIZE") {

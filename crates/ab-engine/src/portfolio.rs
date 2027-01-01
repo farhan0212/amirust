@@ -38,6 +38,7 @@ struct SymPending {
     target: usize,
     scale_in: bool,
     scale_out: bool,
+    stop_reason: Option<&'static str>,
 }
 
 struct SymState {
@@ -104,6 +105,13 @@ struct PortSim {
     total_commission: f64,
     total_slippage: f64,
     allow_position_shrinking: bool,
+    max_traded_pct: Option<f64>,
+    max_traded_hits: u64,
+    settlement_delay_days: usize,
+    unsettled_cash: Vec<(i64, f64)>,
+    early_exit_bars: usize,
+    early_exit_days: usize,
+    early_exit_fee_pct: f64,
 }
 
 impl PortSim {
@@ -117,6 +125,13 @@ impl PortSim {
             total_commission: 0.0,
             total_slippage: 0.0,
             allow_position_shrinking,
+            max_traded_pct: None,
+            max_traded_hits: 0,
+            settlement_delay_days: 0,
+            unsettled_cash: Vec::new(),
+            early_exit_bars: 0,
+            early_exit_days: 0,
+            early_exit_fee_pct: 0.0,
         }
     }
 
@@ -314,6 +329,7 @@ impl PortSim {
                 slippage: finite(op.entry_slippage + slip_cost),
                 bars_held: bar_idx.saturating_sub(op.entry_index),
                 exit_reason: reason.into(),
+                exit_reason_code: super::exit_reason_code(reason),
                 symbol: Some(symbol.to_string()),
                 leg_index: Some(li + 1),
                 leg_count: Some(leg_count),
@@ -500,17 +516,26 @@ fn select_entries(
 // ---------------------------------------------------------------------------
 
 fn exec_due_close(sim: &mut PortSim, st: &SymState, p: &SymPending, e: usize, price_at_open: bool) {
-    let fallback = if price_at_open {
+    let fallback = if p.stop_reason.is_some() {
+        // ExitAtStop=2: isi di open bar berikutnya.
+        st.bars[e].open
+    } else if price_at_open {
         st.bars[e].open
     } else {
         st.bars[e].close
     };
-    let base = price_for_kind(&st.sig, p.kind, e, fallback);
+    let base = if p.stop_reason.is_some() {
+        // Stop defer: gunakan open bar target (jangan pakai BuyPrice/SellPrice override).
+        fallback
+    } else {
+        let bound = if st.sig.directives.price_bound_checking { st.bars.get(e) } else { None };
+        price_for_kind(&st.sig, p.kind, e, fallback, bound)
+    };
     if !(base.is_finite() && base > 0.0) {
         return;
     }
     if st.pos.is_some() {
-        let reason = if p.scale_out { "scale_out" } else { "signal" };
+        let reason = p.stop_reason.unwrap_or(if p.scale_out { "scale_out" } else { "signal" });
         sim.close_position(&st.symbol, base, st.bars[e].ts, e, reason);
     }
 }
@@ -541,7 +566,8 @@ fn execute_entry(
         return;
     };
     let fallback = if price_at_open { bar_k.open } else { bar_k.close };
-    let base = price_for_kind(&states[si].sig, cand.kind, k, fallback);
+    let bound = if states[si].sig.directives.price_bound_checking { states[si].bars.get(k) } else { None };
+    let base = price_for_kind(&states[si].sig, cand.kind, k, fallback, bound);
     if !(base.is_finite() && base > 0.0) {
         return;
     }
@@ -759,9 +785,29 @@ pub fn run_backtest_portfolio(
             // 2) Stop / N-bar pada bar e (hanya bila posisi terbuka).
             if states[si].pos.is_some() {
                 if let Some(op) = states[si].pos.clone() {
-                    if let Some((base, reason)) = evaluate_stops(&states[si].sig, &op, states[si].book.as_ref(), &states[si].bars, e) {
-                        sim.close_position(&states[si].symbol, base, states[si].bars[e].ts, e, reason);
-                        sync_pos(&sim, &mut states[si]);
+                    if let Some(hit) = evaluate_stops(&states[si].sig, &op, states[si].book.as_ref(), &states[si].bars, e) {
+                        if hit.defer_next_open {
+                            let target = e + 1;
+                            if target < states[si].bars.len() {
+                                states[si].pend.push(SymPending {
+                                    kind: if op.side == Side::Buy { PendingKind::CloseLong } else { PendingKind::CloseShort },
+                                    hint_pct: None,
+                                    hint_amount: None,
+                                    target,
+                                    scale_in: false,
+                                    scale_out: false,
+                                    stop_reason: Some(hit.reason),
+                                });
+                            } else {
+                                sim.close_position(&states[si].symbol, hit.fill_price, states[si].bars[e].ts, e, hit.reason);
+                                sync_pos(&sim, &mut states[si]);
+                            }
+                        } else if hit.fill_price.is_finite() && hit.fill_price > 0.0 {
+                            sim.close_position(&states[si].symbol, hit.fill_price, states[si].bars[e].ts, e, hit.reason);
+                            sync_pos(&sim, &mut states[si]);
+                        }
+                        // Catatan: reentry_delay stop di portofolio belum diblokir di level scheduler global
+                        // (Fase 2 lanjutan bisa menambah state per-simbol). Single-symbol sudah didukung.
                     }
                 }
             }
@@ -826,7 +872,8 @@ pub fn run_backtest_portfolio(
                 if delay == 0 {
                     // Eksekusi segera di bar e.
                     let fallback = if price_at_open { states[si].bars[e].open } else { states[si].bars[e].close };
-                    let base = price_for_kind(&states[si].sig, kind, e, fallback);
+                    let bound = if states[si].sig.directives.price_bound_checking { states[si].bars.get(e) } else { None };
+                    let base = price_for_kind(&states[si].sig, kind, e, fallback, bound);
                     if !(base.is_finite() && base > 0.0) {
                         continue;
                     }
@@ -873,6 +920,7 @@ pub fn run_backtest_portfolio(
                             target,
                             scale_in,
                             scale_out,
+                            stop_reason: None,
                         });
                     }
                 }
@@ -1128,5 +1176,6 @@ pub fn run_backtest_portfolio(
         yearly_returns,
         overlays,
         symbol_stats,
+        max_traded_hits: sim.max_traded_hits,
     })
 }

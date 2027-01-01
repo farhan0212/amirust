@@ -72,10 +72,26 @@ pub struct StopSpec {
     /// Ambang profit (satuan `mode`) sebelum trailing stop mulai ratchet.
     /// `None`/0 = ratchet aktif sejak bar pertama setelah entry.
     pub activation_floor: Option<f64>,
+    /// 0 = exit di harga close (cek close vs level), 1 = exit di level stop (default),
+    /// 2 = cek High/Low tapi isi di open bar berikutnya.
+    pub exit_at_stop: u8,
+    /// true = amount dievaluasi ulang tiap bar (default, perilaku lama).
+    /// false = kunci amount pada bar entry.
+    pub volatile: bool,
+    /// Setelah stop ini kena, abaikan sinyal entry N bar.
+    pub reentry_delay: usize,
+    /// Offset bar validitas stop (inklusif). None/0 = tidak dibatasi.
+    pub valid_from: Option<usize>,
+    /// Offset bar validitas stop (inklusif). None/0 = tidak dibatasi.
+    pub valid_to: Option<usize>,
 }
 
+/// Urutan evaluasi stop. Nilai adalah kode alasan: 6 ruin, 2 loss, 3 profit, 4 trailing, 5 N-bar.
+/// Default: ruin → loss → profit → trailing → N-bar.
+pub const DEFAULT_STOP_PRECEDENCE: [u8; 5] = [6, 2, 3, 4, 5];
+
 /// Direktif backtest yang dikumpulkan dari formula (SetOption/SetTradeDelays/ApplyStop).
-#[derive(Clone, Debug, Default)]
+#[derive(Clone, Debug)]
 pub struct TradeDirectives {
     /// [buy, sell, short, cover] dalam bar. None = pakai default timing engine.
     pub trade_delays: Option<[usize; 4]>,
@@ -86,7 +102,55 @@ pub struct TradeDirectives {
     /// SetOption("AllowPositionShrinking", ...): true = potong qty ke kas tersedia; false = tolak.
     /// None = tidak diset formula (engine pakai default konteksnya).
     pub allow_position_shrinking: Option<bool>,
+    /// SetOption("PriceBoundChecking", ...): jepit harga kustom ke [Low,High] bar eksekusi. Default false.
+    pub price_bound_checking: bool,
+    /// SetOption("AllowSameBarExit", ...): izinkan exit di bar yang sama dengan entry. Default true.
+    pub allow_same_bar_exit: bool,
+    /// SetOption("ReverseSignalForcesExit", ...): sinyal entry lawan arah memaksa exit. Default false.
+    pub reverse_signal_forces_exit: bool,
+    /// SetOption("HoldMinBars", ...): tahan exit minimal N bar sejak entry.
+    pub hold_min_bars: usize,
+    /// SetOption("HoldMinDays", ...): tahan exit minimal N hari kalender sejak entry.
+    pub hold_min_days: usize,
+    /// SetOption("MaxTraded", ...): batas ukuran trade sebagai % volume bar entry. None = tidak dibatasi.
+    pub max_traded_pct: Option<f64>,
+    /// SetOption("SettlementDelay", ...): hari kalender sebelum hasil jual bisa dipakai beli.
+    pub settlement_delay_days: usize,
+    /// SetOption("EarlyExitBars", ...): periode bar untuk fee early exit.
+    pub early_exit_bars: usize,
+    /// SetOption("EarlyExitDays", ...): periode hari kalender untuk fee early exit.
+    pub early_exit_days: usize,
+    /// SetOption("EarlyExitFee", ...): fee persen bila exit dalam periode early-exit.
+    pub early_exit_fee_pct: f64,
+    /// SetOption("DisableRuinStop", ...): nonaktifkan paksa-exit saat equity <= 0.
+    pub disable_ruin_stop: bool,
     pub stops: Vec<StopSpec>,
+    /// Urutan evaluasi stop (kode alasan). Default = DEFAULT_STOP_PRECEDENCE.
+    pub stop_precedence: [u8; 5],
+}
+
+impl Default for TradeDirectives {
+    fn default() -> Self {
+        Self {
+            trade_delays: None,
+            initial_equity: None,
+            round_lot_size: None,
+            allow_position_shrinking: None,
+            price_bound_checking: false,
+            allow_same_bar_exit: true,
+            reverse_signal_forces_exit: false,
+            hold_min_bars: 0,
+            hold_min_days: 0,
+            max_traded_pct: None,
+            settlement_delay_days: 0,
+            early_exit_bars: 0,
+            early_exit_days: 0,
+            early_exit_fee_pct: 0.0,
+            disable_ruin_stop: false,
+            stops: Vec::new(),
+            stop_precedence: DEFAULT_STOP_PRECEDENCE,
+        }
+    }
 }
 
 #[derive(Clone, Debug)]
